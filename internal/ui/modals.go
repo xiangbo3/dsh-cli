@@ -154,7 +154,7 @@ func subHistoryLines(loc *i18n.Locale, events []protocol.HistoryEntry) []string 
 		case "tool/call":
 			var d protocol.ToolCallEventData
 			if json.Unmarshal(ev.Data, &d) == nil && d.Name != "" {
-				lines = append(lines, "    "+d.Name)
+				lines = append(lines, "    "+textutil.StripTerminal(d.Name))
 			}
 		case "turn/end":
 			lines = append(lines, "  ──")
@@ -1227,7 +1227,10 @@ type modelEdit struct {
 func newModelEdit(loc *i18n.Locale, provider, origId string, base json.RawMessage, seedId, seedName string) *modelEdit {
 	e := &modelEdit{loc: loc, provider: provider, origId: origId, base: base}
 	e.inputOn[0] = true // the web fallback: text
-	set := func(i int, s string) { e.edits[i] = lineEdit{val: []rune(s), cur: len(s)} }
+	set := func(i int, s string) {
+		rs := []rune(s)
+		e.edits[i] = lineEdit{val: rs, cur: len(rs)}
+	}
 	set(0, seedId)
 	set(1, seedName)
 	var stored struct {
@@ -1496,7 +1499,7 @@ func (s *searchModal) view(m *Model, w, h int) []string {
 		}
 		snip := r.Snippet
 		if len(snip) > w-12 && w > 24 {
-			snip = snip[:w-13] + "…"
+			snip = textutil.Truncate(snip, w-12, "…")
 		}
 		lines = append(lines, truncDisplay(cursor+th.CardStyle(th.Plain()).Render("#"+shortID(r.SessionId)+"  ")+th.CardStyle(th.Faint()).Render(snip), w))
 	}

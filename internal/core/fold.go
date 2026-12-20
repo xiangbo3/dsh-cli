@@ -212,6 +212,10 @@ func NewTranscript() *Transcript {
 var genCounter int64
 
 // stamp marks it with its render identity (Gen) and a fresh Ver epoch.
+// The counter is process-wide but every Store increments it under its
+// OWN lock: two stores (parallel tests, future multi-host apps) race on
+// a plain ++, and a duplicated Gen pins a stale row in the render cache
+// forever. An atomic add costs a few ns per published item.
 func (t *Transcript) stamp(it *Item) *Item {
 	it.Gen = int(atomic.AddInt64(&genCounter, 1))
 	return it
@@ -267,9 +271,20 @@ func dropPendingEchoText(t *Transcript, text string) bool {
 	return false
 }
 
+// applyDecoded carries payloads Store.Event decoded before locking, so
+// the fold does not unmarshal the same bytes twice.
+type applyDecoded struct {
+	turnEnd *protocol.TurnEndEventData
+	todos   *protocol.TodoWriteEventData
+}
+
 // Apply absorbs one session event in order. It returns whether the fold
 // changed. Out-of-order events (seq <= maxSeq) are dropped.
 func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsage) {
+	return t.apply(ev, nil)
+}
+
+func (t *Transcript) apply(ev *protocol.SessionEvent, dec *applyDecoded) (bool, *protocol.TokenUsage) {
 	if ev.Seq > 0 && ev.Seq <= t.maxSeq {
 		return false, nil
 	}
@@ -293,7 +308,9 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		return true, nil
 	case "turn/end":
 		var d protocol.TurnEndEventData
-		if err := json.Unmarshal(ev.Data, &d); err != nil {
+		if dec != nil && dec.turnEnd != nil {
+			d = *dec.turnEnd
+		} else if err := json.Unmarshal(ev.Data, &d); err != nil {
 			return false, nil
 		}
 		t.attrTurn(d.Turn)
@@ -302,6 +319,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		if t.TurnStartAt > 0 && ev.Time > t.TurnStartAt {
 			ms = ev.Time - t.TurnStartAt
 		}
+		d.Reason.Kind = textutil.StripTerminal(d.Reason.Kind)
 		t.Items = append(t.Items, t.stamp(&Item{
 			Kind:    KindTurnEnd,
 			Seq:     ev.Seq,
@@ -382,9 +400,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		// by the assistant/message event itself; an abandoned one (retry,
 		// stream error) committed nothing — drop the partial row the
 		// chunks built, as the web client drops its in-flight card.
-		var d struct {
-			Outcome string `json:"outcome"`
-		}
+		var d protocol.StreamEndData
 		if json.Unmarshal(ev.Data, &d) != nil || d.Outcome != "abandoned" || !t.streaming {
 			return false, nil
 		}
@@ -400,7 +416,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 			return false, nil
 		}
 		t.attrTurn(d.Turn)
-		tb := &ToolBlock{Id: d.CallId, Name: textutil.StripTerminal(d.Name), Args: textutil.StripTerminal(d.Arguments), ArgsFull: textutil.StripTerminal(d.Arguments), CallSeq: ev.Seq, CallTime: ev.Time}
+		tb := &ToolBlock{Id: d.CallId, Name: textutil.StripTerminal(d.Name), Args: textutil.StripTerminal(d.Arguments), ArgsFull: capArgsFull(d.Arguments), CallSeq: ev.Seq, CallTime: ev.Time}
 		t.ensureToolBlock(tb)
 		t.noteSeq(ev.Seq, ev.Time)
 		return true, nil
@@ -447,7 +463,9 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		return true, nil
 	case "todo/write":
 		var d protocol.TodoWriteEventData
-		if err := json.Unmarshal(ev.Data, &d); err != nil {
+		if dec != nil && dec.todos != nil {
+			d = *dec.todos
+		} else if err := json.Unmarshal(ev.Data, &d); err != nil {
 			return false, nil
 		}
 		t.noteSeq(ev.Seq, ev.Time)
@@ -470,6 +488,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 			return false, nil
 		}
 		d.Text = textutil.StripTerminal(d.Text)
+		d.Kind = textutil.StripTerminal(d.Kind)
 		for i := len(t.Items) - 1; i >= 0; i-- {
 			if t.Items[i].Kind == KindCommand && t.Items[i].CmdRun != nil && t.Items[i].CmdDone == nil && t.Items[i].CmdRun.CommandId == d.CommandId {
 				cp := *t.Items[i]
@@ -501,7 +520,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		_ = json.Unmarshal(ev.Data, &d)
 		note := "model retry"
 		if d.Message != "" {
-			note += ": " + d.Message
+			note += ": " + textutil.StripTerminal(d.Message)
 		}
 		t.Items = append(t.Items, t.stamp(&Item{Kind: KindNote, Seq: ev.Seq, Time: ev.Time, Note: note}))
 		t.noteSeq(ev.Seq, ev.Time)
@@ -537,7 +556,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		_ = json.Unmarshal(ev.Data, &d)
 		note := "workflow " + ev.Type[strings.LastIndex(ev.Type, "/")+1:]
 		if d.Name != "" {
-			note += " " + d.Name
+			note += " " + textutil.StripTerminal(d.Name)
 		}
 		t.Items = append(t.Items, t.stamp(&Item{Kind: KindNote, Seq: ev.Seq, Time: ev.Time, Note: note}))
 		t.noteSeq(ev.Seq, ev.Time)
@@ -547,7 +566,7 @@ func (t *Transcript) Apply(ev *protocol.SessionEvent) (bool, *protocol.TokenUsag
 		if len(raw) > 160 {
 			raw = textutil.Truncate(raw, 160, "…")
 		}
-		t.Items = append(t.Items, t.stamp(&Item{Kind: KindUnknown, Seq: ev.Seq, Time: ev.Time, Note: ev.Type, Raw: raw, Ignorable: ev.Ignorable}))
+		t.Items = append(t.Items, t.stamp(&Item{Kind: KindUnknown, Seq: ev.Seq, Time: ev.Time, Note: textutil.StripTerminal(ev.Type), Raw: raw, Ignorable: ev.Ignorable}))
 		t.noteSeq(ev.Seq, ev.Time)
 		return true, nil
 	}
@@ -586,6 +605,25 @@ func (t *Transcript) Prepend(events []*protocol.SessionEvent) {
 		t.curItemIdx += len(scratch.Items)
 	}
 	// Streaming continues from the pre-existing state if any.
+}
+
+// TrimOlder drops the oldest k published items through a fresh slice,
+// keeping the streaming cursor consistent (the same contract Prepend and
+// removeItem honor: curItemIdx must move with every Items rebuild, or the
+// next delta publish replaces the wrong row or faults).
+func (t *Transcript) TrimOlder(k int) {
+	if k <= 0 || k >= len(t.Items) {
+		return
+	}
+	t.Items = append(t.Items[:0:0], t.Items[k:]...)
+	switch {
+	case t.curItemIdx == -1:
+	case t.curItemIdx < k: // the in-flight row itself was dropped
+		t.curItemIdx = -1
+		t.curItem = nil
+	default:
+		t.curItemIdx -= k
+	}
 }
 
 // contextInjection reports whether a user message is a model-facing context
@@ -665,6 +703,16 @@ func (t *Transcript) noteSeq(seq int64, time int64) {
 	}
 }
 
+// Chunk folds one pre-decoded streaming delta (the re-emit layer's
+// synthetic frames carry the decoded chunk and skip the Data unmarshal;
+// same body as Apply's assistant/chunk case).
+func (t *Transcript) Chunk(turn, step int, when int64, c *protocol.StreamChunk) {
+	t.attrTurn(turn)
+	t.beginStreaming(turn, step)
+	t.applyChunk(*c, when)
+	t.noteSeq(0, when)
+}
+
 // Streaming is the in-flight item the fold is assembling (nil when no
 // step is mid-stream): its Usage is the live preview (a usage chunk),
 // nil until one lands.
@@ -683,7 +731,11 @@ func (t *Transcript) Streaming() *Item {
 // Items slice, so on a long transcript the fold ran away with the CPU.
 const (
 	streamPublishEvery = 8
-	streamPublishMinMs = 50
+	// The floor is 100ms (was 50): the markdown re-render of the
+	// in-flight item is the dominant cost at publish time, and a slower
+	// stream's half-second cadence is not visible — structural chunks
+	// (block start/end, usage, finish) still publish at once.
+	streamPublishMinMs = 100
 )
 
 func (t *Transcript) beginStreaming(turn, step int) bool {
@@ -725,7 +777,7 @@ func (t *Transcript) applyChunk(c protocol.StreamChunk, time int64) {
 			case "tool-call":
 				b.Kind = "tool"
 				if c.Block != nil {
-					b.Tool = &ToolBlock{Id: c.Block.Id, Name: textutil.StripTerminal(c.Block.Name), ArgsFull: textutil.StripTerminal(c.Block.Arguments), Args: textutil.StripTerminal(c.Block.Arguments), CallTime: time}
+					b.Tool = &ToolBlock{Id: c.Block.Id, Name: textutil.StripTerminal(c.Block.Name), ArgsFull: capArgsFull(c.Block.Arguments), Args: textutil.StripTerminal(c.Block.Arguments), CallTime: time}
 				} else {
 					b.Tool = &ToolBlock{CallTime: time}
 				}
@@ -759,7 +811,7 @@ func (t *Transcript) applyChunk(c protocol.StreamChunk, time int64) {
 					b.Kind = "reasoning"
 				case "tool-call":
 					b.Kind = "tool"
-					b.Tool = &ToolBlock{Id: c.Block.Id, Name: textutil.StripTerminal(c.Block.Name), ArgsFull: textutil.StripTerminal(c.Block.Arguments), Args: textutil.StripTerminal(c.Block.Arguments), CallTime: time}
+					b.Tool = &ToolBlock{Id: c.Block.Id, Name: textutil.StripTerminal(c.Block.Name), ArgsFull: capArgsFull(c.Block.Arguments), Args: textutil.StripTerminal(c.Block.Arguments), CallTime: time}
 				}
 			}
 		}
@@ -830,6 +882,9 @@ func (t *Transcript) publishStreaming(time int64) {
 		}
 		if b.Tool != nil && b.Tool.argsDelta.Len() > 0 {
 			b.Tool.ArgsFull += textutil.StripTerminal(b.Tool.argsDelta.String())
+			if len(b.Tool.ArgsFull) > argsFullCap {
+				b.Tool.ArgsFull = truncateMiddle(b.Tool.ArgsFull, argsFullCap)
+			}
 			b.Tool.argsDelta.Reset()
 		}
 	}
@@ -924,7 +979,7 @@ func (t *Transcript) buildAssistantItem(m *protocol.Message, usage *protocol.Tok
 		case "reasoning":
 			it.Blocks = append(it.Blocks, ABlock{Kind: "reasoning", Text: textutil.StripTerminal(b.Text)})
 		case "tool-call":
-			tb := &ToolBlock{Id: b.Id, Name: textutil.StripTerminal(b.Name), Args: truncateMiddle(textutil.StripTerminal(b.Arguments), 120), ArgsFull: textutil.StripTerminal(b.Arguments), CallSeq: seq, CallTime: time}
+			tb := &ToolBlock{Id: b.Id, Name: textutil.StripTerminal(b.Name), Args: truncateMiddle(textutil.StripTerminal(b.Arguments), 120), ArgsFull: capArgsFull(b.Arguments), CallSeq: seq, CallTime: time}
 			t.ensureToolBlock(tb)
 			ref := tb
 			if tb.Id != "" {
@@ -1002,3 +1057,10 @@ func (t *Transcript) addGenSample(at int64, out int, firstTokenAt int64) {
 
 // truncateMiddle keeps head + tail (shared rune-safe helper).
 func truncateMiddle(s string, n int) string { return textutil.TruncateMiddle(s, n) }
+
+// argsFullCap bounds the full tool arguments a block keeps (the expanded
+// preview and the size estimate); longer arguments keep head and tail.
+const argsFullCap = 64 << 10
+
+// capArgsFull strips terminal escapes and clamps to argsFullCap.
+func capArgsFull(s string) string { return truncateMiddle(textutil.StripTerminal(s), argsFullCap) }

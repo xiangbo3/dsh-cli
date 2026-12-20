@@ -18,6 +18,7 @@ func (c *Client) Describe(ctx context.Context) (*protocol.HostDescription, error
 	if err := c.call(ctx, protocol.MHostDescribe, struct{}{}, &v); err != nil {
 		return nil, err
 	}
+	stripHostDescription(&v)
 	return &v, nil
 }
 
@@ -123,6 +124,7 @@ func (c *Client) Models(ctx context.Context, sessionId string) (*protocol.Sessio
 	}{sessionId}, &v); err != nil {
 		return nil, err
 	}
+	stripSessionModels(&v)
 	return &v, nil
 }
 
@@ -264,6 +266,7 @@ func (c *Client) Search(ctx context.Context, query string) (*protocol.SessionSea
 	}{query}, &v); err != nil {
 		return nil, err
 	}
+	stripSearch(&v)
 	return &v, nil
 }
 
@@ -378,6 +381,7 @@ func (c *Client) Skills(ctx context.Context, sessionId string) ([]protocol.Skill
 	}{sessionId}, &v); err != nil {
 		return nil, err
 	}
+	stripSkillEntries(v.Skills)
 	return v.Skills, nil
 }
 
@@ -387,6 +391,7 @@ func (c *Client) AgentPresets(ctx context.Context) (*protocol.AgentPresetListRes
 	if err := c.call(ctx, protocol.MAgentPresetList, struct{}{}, &v); err != nil {
 		return nil, err
 	}
+	stripAgentPresets(&v)
 	return &v, nil
 }
 
@@ -400,6 +405,7 @@ func (c *Client) PermissionCatalog(ctx context.Context) (*protocol.PermissionCat
 	if err := c.call(ctx, "permissionPresets.catalog", struct{}{}, &v); err != nil {
 		return nil, err
 	}
+	stripPermissionCatalog(&v)
 	return &v, nil
 }
 

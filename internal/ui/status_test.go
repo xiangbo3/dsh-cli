@@ -214,6 +214,31 @@ func TestStatusSectionsRender(t *testing.T) {
 	}
 }
 
+// The popup's totals and cost fold the cache read / write volumes into
+// the input side on every section.
+func TestStatusDisplayFoldsCache(t *testing.T) {
+	rec := usage.New(t.TempDir() + "/usage.json")
+	m := newStatusTestModel(t, rec)
+	m.tokenInPrice = 1000
+	now := time.Now().UnixMilli()
+	rec.Record("s1", "ws1", now, 1, &protocol.TokenUsage{
+		InputTokens: 1000, OutputTokens: 200,
+		CacheReadTokens: 5000, CacheWriteTokens: 1000,
+	})
+	m.localSlash("status", "")
+	sm := m.topModal().(*statusModal)
+	joined := strings.Join(sm.view(m, 66, 16), "\n")
+	if !strings.Contains(joined, "7.0K in / 200 out (7.0)") {
+		t.Fatalf("cache not folded into the shown totals/cost:\n%s", joined)
+	}
+	// The sessions section carries the same folded row.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	seLines := strings.Join(sm.view(m, 66, 16), "\n")
+	if !strings.Contains(seLines, "7.0K in / 200 out (7.0)") {
+		t.Fatalf("cache not folded into the session rows:\n%s", seLines)
+	}
+}
+
 func TestStatusSectionNoneFaces(t *testing.T) {
 	m := newStatusTestModel(t, usage.New(t.TempDir()+"/usage.json"))
 	m.localSlash("status", "")

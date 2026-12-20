@@ -128,9 +128,23 @@ func TestReportGrouping(t *testing.T) {
 	}
 }
 
+// The popup folds the cache volumes into the displayed input side; the
+// document keeps the counters disjoint.
+func TestDisplayFoldsCache(t *testing.T) {
+	tr := Totals{In: 100, Out: 50, CR: 700, CW: 30, R: 5}
+	if in, out := tr.Display(); in != 830 || out != 50 {
+		t.Fatalf("display = %d/%d, want 830/50", in, out)
+	}
+	if tr.Count() != 880 {
+		t.Fatalf("count = %d, want 880", tr.Count())
+	}
+}
+
 func TestPersistenceRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "usage.json")
-	t1 := dayAt(t, time.Date(2025, 9, 3, 0, 0, 0, 0, time.Local), 9, 0)
+	// Inside the prune horizon: the reload's age pass must not drop the
+	// fixture's sessions under the assertions.
+	t1 := dayAt(t, time.Now().Add(-24*time.Hour), 9, 0)
 	r := New(p)
 	r.Record("s1", "w1", t1, 1, tok(10, 5))
 	r.Record("s2", "", t1, 9, tok(7, 3))
@@ -262,16 +276,19 @@ func TestRecordProjectionRepairsPerEventTotals(t *testing.T) {
 
 func TestRecordProjectionPersistence(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "usage.json")
+	// Recent stamps: inside the prune horizon, the reload's age pass
+	// keeps the fixture's sessions under the assertions.
+	now := time.Now().UnixMilli()
 	r := New(p)
-	r.RecordProjection("s1", "w1", 1000, 10, hostTok(100, 10, 50, 0))
+	r.RecordProjection("s1", "w1", now-1000, 10, hostTok(100, 10, 50, 0))
 	r.Close()
 	r2 := New(p)
 	// The baseline survived the round trip: a re-delivered same-seq
 	// value is a no-op; the next seq counts only the advance.
-	if r2.RecordProjection("s1", "w1", 2000, 10, hostTok(100, 10, 50, 0)) {
+	if r2.RecordProjection("s1", "w1", now, 10, hostTok(100, 10, 50, 0)) {
 		t.Fatal("reloaded baseline re-counted")
 	}
-	if !r2.RecordProjection("s1", "w1", 2000, 20, hostTok(120, 15, 60, 0)) {
+	if !r2.RecordProjection("s1", "w1", now, 20, hostTok(120, 15, 60, 0)) {
 		t.Fatal("advance past a reloaded baseline should count")
 	}
 	rep := r2.Report(time.Now())

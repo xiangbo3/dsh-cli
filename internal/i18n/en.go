@@ -106,6 +106,8 @@ var en = map[string]string{
 	"host.down":                 "dsh is not running — start it first with: dsh web --no-open",
 	"webhost.launched":          "dsh web was not running — started it (pid %d, %s); it keeps running after dsh-cli exits",
 	"webhost.restarted":         "stored credentials rejected — restarted dsh web (pid %d, %s); it keeps running after dsh-cli exits",
+	"webhost.stopped":           "stopped dsh web at %s",
+	"webhost.notRunning":        "dsh web is not running at %s",
 	"auth.needed":               "dsh web needs a launch token — copy the ?token=… URL it printed and run: dsh-cli --token <token>",
 	"auth.stale":                "the stored launch token was rejected — dsh web likely restarted; run the fresh ?token=… URL it printed with: dsh-cli --token <token>",
 	"toast.host.connecting":     "host: connecting…",

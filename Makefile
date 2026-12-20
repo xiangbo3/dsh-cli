@@ -33,15 +33,18 @@ deps: .gotmp .gocache
 	go mod tidy
 
 # -buildvcs=false: some sandboxes expose an empty read-only .git that breaks VCS stamping
+# -trimpath -ldflags "-s -w": same size savings as release, without the
+# symbol table and debug info a dev build never needs.
 build: .gotmp .gocache
-	go build -buildvcs=false -o $(BINARY) .
+	go build -buildvcs=false -trimpath -ldflags "-s -w" -o $(BINARY) .
 
 # release: one versioned artifact per (os, arch) pair into releases/:
 # a .tar.gz (dsh-cli-<ver>-<os>-<arch>.tar.gz, the binary inside is
 # dsh-cli); windows keeps the plain exe (dsh-cli-<ver>-<arch>.exe).
 # The last artifact is a source tarball (dsh-cli-<ver>-src.tar.gz):
-# the working tree minus build state and local dev files (the .gitignore
-# conventions), tar members stripped of the leading ./.
+# git's view of the releasable tree (tracked plus untracked-but-not-
+# ignored files), so .gitignore is the only exclusion list — no second
+# copy here to drift out of sync.
 # <ver> is read from internal/version/version.go — no Makefile sync.
 # CGO stays off: every dependency is pure Go, so no cross toolchain is
 # needed. Matrix:
@@ -77,11 +80,9 @@ release: .gotmp .gocache
 		fi; \
 	done; \
 	echo "release: src -> $(RELEASE_DIR)/$(BINARY)-$(VERSION)-src.tar.gz"; \
-	tar --transform 's|^\./||' -czf "$(RELEASE_DIR)/$(BINARY)-$(VERSION)-src.tar.gz" \
-		--exclude='.git' --exclude='.gocache' --exclude='.gotmp' \
-		--exclude='releases' --exclude='$(RELEASE_DIR)' \
-		--exclude='./$(BINARY)' --exclude='./AGENTS.md' --exclude='./smoke.sh' \
-		--exclude='*.log' . || exit 1
+	git ls-files -z --cached --others --exclude-standard | \
+	xargs -0 sh -c 'for f; do [ -e "$$f" ] && printf "%s\0" "$$f"; done' _ | \
+	tar --null -T - -czf "$(RELEASE_DIR)/$(BINARY)-$(VERSION)-src.tar.gz" || exit 1
 
 release-clean:
 	rm -rf $(RELEASE_DIR)

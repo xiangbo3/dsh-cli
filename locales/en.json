@@ -1,5 +1,5 @@
 {
-  "_version": "1.0.56",
+  "_version": "1.0.57",
   "addmodel.adding": "  adding…",
   "addmodel.hint": "  %d checked · ↑↓ select · space toggle · enter add · esc close",
   "addmodel.title": "add models · %s",
@@ -281,7 +281,9 @@
   "verb.wiring": "wiring",
   "verb.working": "working",
   "webhost.launched": "dsh web was not running — started it (pid %d, %s); it keeps running after dsh-cli exits",
+  "webhost.notRunning": "dsh web is not running at %s",
   "webhost.restarted": "stored credentials rejected — restarted dsh web (pid %d, %s); it keeps running after dsh-cli exits",
+  "webhost.stopped": "stopped dsh web at %s",
   "ws.add.row": "add workspace",
   "ws.added": "workspace + %s",
   "ws.archived": "session archived (hidden from the list)",

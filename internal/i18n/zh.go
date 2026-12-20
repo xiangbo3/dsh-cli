@@ -127,6 +127,8 @@ var zh = map[string]string{
 	"host.down":                 "dsh 未运行——请先运行 dsh web --no-open 启动",
 	"webhost.launched":          "dsh web 未运行——已自动启动（pid %d，%s）；dsh-cli 退出后继续运行",
 	"webhost.restarted":         "已保存的鉴权被拒——已重启 dsh web（pid %d，%s）；dsh-cli 退出后继续运行",
+	"webhost.stopped":           "已停止 %s 上的 dsh web",
+	"webhost.notRunning":        "%s 上没有在运行的 dsh web",
 	"lang.current":              "  （当前）",
 	"lang.failed":               "界面语言：%s — %s（保持 %s）",
 	"settings.savefailed":       "配置保存失败：%s",

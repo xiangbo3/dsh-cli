@@ -4,8 +4,11 @@
 package client
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	"dsh-cli/internal/protocol"
 )
 
 // newMuxTest builds a Stream + muxStream pair that bypasses the socket so
@@ -13,7 +16,12 @@ import (
 func newMuxTest(t *testing.T) (*Stream, *muxStream) {
 	t.Helper()
 	s := NewStream("http://127.0.0.1:0")
-	m := &muxStream{s: s, byID: map[string]*muxSub{}, byAddr: map[string]string{}}
+	m := &muxStream{s: s, byID: map[string]*muxSub{}, byAddr: map[string]string{}, attempts: map[string]attemptRef{}}
+	// Production installs the epoch's mux before its reader runs (the
+	// ready frame only lands on the live epoch); mirror that invariant.
+	s.followMu.Lock()
+	s.mux = m
+	s.followMu.Unlock()
 	return s, m
 }
 
@@ -46,27 +54,67 @@ func findFrame(frames []DownlinkFrame, kind string) *DownlinkFrame {
 // decode window). Non-follow streams get an empty args map.
 func TestFollowOpenPayload(t *testing.T) {
 	sess := followOpenPayload("session/follow", FollowAddr{Kind: "session", SessionId: "s1"})
-	req, _ := sess["args"].(map[string]any)["request"].(map[string]any)
-	if req == nil {
-		t.Fatalf("session follow payload has no request: %+v", sess)
+	if !sess.Args.Request.AssistantStream {
+		t.Errorf("assistantStream = false, want true")
 	}
-	if req["assistantStream"] != true {
-		t.Errorf("assistantStream = %v, want true", req["assistantStream"])
-	}
-	addr, _ := req["address"].(map[string]any)
-	if addr["sessionId"] != "s1" || addr["kind"] != "session" {
-		t.Errorf("address = %+v, want kind/session s1", addr)
+	if a := sess.Args.Request.Address; a.Kind != "session" || a.SessionId != "s1" {
+		t.Errorf("address = %+v, want kind/session s1", a)
 	}
 
 	sub := followOpenPayload("session/follow", FollowAddr{Kind: "subagent", ParentSessionId: "p", ChildSessionId: "c", Mode: "m"})
-	subReq, _ := sub["args"].(map[string]any)["request"].(map[string]any)
-	if subReq == nil || subReq["assistantStream"] != true {
-		t.Fatalf("subagent follow must also opt into assistantStream: %+v", sub)
+	if sa := sub.Args.Request.Address; sa.Kind != "subagent" || sa.ParentSessionId != "p" || sa.ChildSessionId != "c" || sa.Mode != "m" {
+		t.Errorf("subagent address = %+v, want p/c m", sa)
+	}
+	if !sub.Args.Request.AssistantStream {
+		t.Errorf("subagent assistantStream = false, want true")
 	}
 
 	events := followOpenPayload("$events", FollowAddr{})
-	if args, _ := events["args"].(map[string]any); len(args) != 0 {
-		t.Errorf("$events args = %+v, want empty", args)
+	if events.Args != (followOpenRequest{}) {
+		t.Errorf("$events args = %+v, want empty", events.Args)
+	}
+}
+
+// TestFollowOpenPayloadWireShape pins the marshaled JSON: the host's
+// strict session/follow args descriptor takes assistantStream as a
+// field OF request — a sibling drops the whole open (gateway/arguments-
+// invalid, zero frames on the transcript stream).
+func TestFollowOpenPayloadWireShape(t *testing.T) {
+	b, err := json.Marshal(followOpenPayload("session/follow", FollowAddr{Kind: "session", SessionId: "s1"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"args":{"request":{"address":{"kind":"session","sessionId":"s1"},"assistantStream":true}}}`
+	if string(b) != want {
+		t.Errorf("payload = %s, want %s", b, want)
+	}
+	b, err = json.Marshal(followOpenPayload("$events", FollowAddr{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"args":{}}` {
+		t.Errorf("$events payload = %s, want {\"args\":{}}", b)
+	}
+}
+
+// TestMuxRouteErrorFrame pins the stream error re-emit: the host's error
+// frame carries {code,message} FLAT on its error field (the gateway's
+// RemoteStreamFailure) — decoding it as nested loses both and the
+// user-facing notice prints "stream: " with nothing.
+func TestMuxRouteErrorFrame(t *testing.T) {
+	s, m := newMuxTest(t)
+	m.route([]byte(`{"type":"error","streamId":"x1","error":{"code":"session/not-found","message":"no session x"}}`))
+	frames := drainFrames(t, s)
+	f := findFrame(frames, protocol.FStreamError)
+	if f == nil {
+		t.Fatalf("frames = %+v, want a stream/error frame", frames)
+	}
+	var errf protocol.StreamError
+	if err := json.Unmarshal(f.Payload, &errf); err != nil {
+		t.Fatal(err)
+	}
+	if errf.Error.Code != "session/not-found" || errf.Error.Message != "no session x" {
+		t.Errorf("stream error = %+v, want the flat code/message decoded", errf.Error)
 	}
 }
 
@@ -95,6 +143,41 @@ func TestMuxFollowEventReemits(t *testing.T) {
 	f := findFrame(frames, "session/event")
 	if f == nil {
 		t.Fatalf("frames = %+v, want a session/event frame", frames)
+	}
+	if f.Event == nil || f.Sess != "s1" || f.Payload != nil {
+		t.Errorf("follow event frame = %+v, want the decoded event carried", f)
+	}
+}
+
+// TestMuxAssistantStreamReemitsChunks pins the chunk hot path: live model
+// frames become session/event frames carrying the decoded event (plus the
+// pre-decoded delta on chunks) — no JSON is produced for the pump to
+// re-parse.
+func TestMuxAssistantStreamReemitsChunks(t *testing.T) {
+	s, m := newMuxTest(t)
+	follow := &muxSub{endpoint: "session/follow", addr: FollowAddr{Kind: "session", SessionId: "s1"}}
+
+	m.emit(follow, follow.endpoint, []byte(`{"type":"assistant-stream","frame":{"type":"start","attemptId":"a1","turn":2,"step":1,"time":10}}`))
+	m.emit(follow, follow.endpoint, []byte(`{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","time":11,"chunk":{"type":"text-delta","index":0,"text":"hi"}}}`))
+	m.emit(follow, follow.endpoint, []byte(`{"type":"assistant-stream","frame":{"type":"end","attemptId":"a1","time":12,"outcome":{"kind":"abandoned"}}}`))
+	frames := drainFrames(t, s)
+	var chunks, ends int
+	for _, f := range frames {
+		switch {
+		case f.Event != nil && f.Event.Type == "assistant/chunk":
+			chunks++
+			if f.Sess != "s1" || f.Turn != 2 || f.Step != 1 || f.Payload != nil || f.Chunk == nil || f.Chunk.Type != "text-delta" || f.Chunk.Text != "hi" {
+				t.Errorf("chunk frame = %+v (chunk %+v)", f, f.Chunk)
+			}
+		case f.Event != nil && f.Event.Type == "assistant/stream-end":
+			ends++
+			if f.Sess != "s1" || !contains(f.Event.Data, `"outcome":"abandoned"`) {
+				t.Errorf("stream-end frame = %+v", f)
+			}
+		}
+	}
+	if chunks != 1 || ends != 1 {
+		t.Fatalf("frames = %+v, want one chunk and one stream-end", frames)
 	}
 }
 

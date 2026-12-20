@@ -10,10 +10,12 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"dsh-cli/internal/version"
 )
@@ -47,6 +49,11 @@ type Config struct {
 	// omitted): no launch token — only an un-gated (old) build, or a
 	// stored Cookie for the same base, can be reached.
 	Token string `json:"token,omitempty"`
+	// TokenFor is the server base the stored token was printed by (the
+	// same issuer binding CookieFor gives the cookie: a token minted by
+	// one host must not be shipped in another host's exchange query;
+	// empty = pre-binding capture, accepted once and re-stamped).
+	TokenFor string `json:"tokenFor,omitempty"`
 	// Cookie is the exchanged session cookie ("name=value"), valid
 	// only for the base recorded in CookieFor.
 	Cookie string `json:"cookie,omitempty"`
@@ -108,8 +115,12 @@ func Load() Config {
 		return Config{}
 	}
 	// The file carries credentials (token, cookie): owner-only, even
-	// when an older version left it world-readable.
-	_ = os.Chmod(p, 0o600)
+	// when an older version left it world-readable. Stat first — a chmod
+	// on an already-correct file is a needless syscall (and a ctime
+	// bump) on every Load.
+	if st, err := os.Stat(p); err == nil && st.Mode().Perm() != 0o600 {
+		_ = os.Chmod(p, 0o600)
+	}
 	// Pre-split price files (one tokenPrice for everything): carry it
 	// over to the input price and drop the legacy key.
 	if c.TokenPrice > 0 {
@@ -143,12 +154,20 @@ func ResolveURL(explicit string) string {
 	return DefaultURL
 }
 
+// saveMu serializes Save within this process; the pid in the temp name
+// keeps concurrent PROCESSES from sharing one tmp and racing its
+// write→rename (a torn tmp is lost by the other's rename, corrupting
+// the file for both).
+var saveMu sync.Mutex
+
 // Save writes the configuration file atomically (temp + rename),
 // creating the data directory when absent. Callers pass the FULL config
 // (Load, mutate, Save) so a value the file does not yet have is not lost
 // to the write. The file is a convenience: callers that must not boot on
 // a write failure treat the returned error as best-effort.
 func Save(c Config) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
 	c.Version = version.Version // the file is owned by the program that writes it
 	p, err := path()
 	if err != nil {
@@ -161,11 +180,14 @@ func Save(c Config) error {
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
+	tmp := fmt.Sprintf("%s.tmp.%d", p, os.Getpid())
 	// 0600: the file holds the launch token and the session cookie.
+	// WriteFile only applies the mode to a new tmp — a leftover from an
+	// older (0644) run would ride the rename — so chmod explicitly.
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, p); err != nil {
 		_ = os.Remove(tmp)
 		return err

@@ -22,6 +22,8 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"runtime/pprof"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -42,9 +44,14 @@ import (
 )
 
 func main() {
+	applyMemoryLimit()
+	stopProfile := startProfile()
+	defer stopProfile()
 	o := oneoff.Opts{}
 	showVersion := false
+	stopWeb := false
 	flag.CommandLine.BoolVar(&showVersion, "version", false, "print client version and exit")
+	flag.CommandLine.BoolVar(&stopWeb, "stop-web", false, "stop the loopback dsh web (this dsh-cli's child or a sibling's) and exit")
 	registerFlags(&o)
 	if showVersion {
 		fmt.Printf("dsh-cli %s\n", version.Version)
@@ -55,6 +62,19 @@ func main() {
 	// picks its face.
 	i18n.Boot()
 	pos := flag.Args()
+
+	if stopWeb {
+		stopped, err := webhost.Stop(o.URL)
+		switch {
+		case err != nil:
+			fatalf("stop-web: %v", err)
+		case !stopped:
+			fmt.Fprintln(os.Stdout, i18n.LoadDefault().T("webhost.notRunning", o.URL))
+		default:
+			fmt.Fprintln(os.Stdout, i18n.LoadDefault().T("webhost.stopped", o.URL))
+		}
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -139,6 +159,68 @@ func main() {
 		}
 	default:
 		fatalf("unknown command: %s", cmd)
+	}
+}
+
+// applyMemoryLimit bounds the Go heap (DSH_GOMEMLIMIT, bytes with an
+// optional K/M/G suffix; default 512MiB). A long TUI session folds
+// growing transcripts; without a limit the heap only ever grows.
+func applyMemoryLimit() {
+	limit := int64(512 << 20)
+	if v := strings.TrimSpace(os.Getenv("DSH_GOMEMLIMIT")); v != "" {
+		if n, err := parseByteSize(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	debug.SetMemoryLimit(limit)
+}
+
+func parseByteSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "GiB") || strings.HasSuffix(s, "GB") || strings.HasSuffix(s, "G"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(s, "GiB")
+		s = strings.TrimSuffix(s, "GB")
+		s = strings.TrimSuffix(s, "G")
+	case strings.HasSuffix(s, "MiB") || strings.HasSuffix(s, "MB") || strings.HasSuffix(s, "M"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(s, "MiB")
+		s = strings.TrimSuffix(s, "MB")
+		s = strings.TrimSuffix(s, "M")
+	case strings.HasSuffix(s, "KiB") || strings.HasSuffix(s, "KB") || strings.HasSuffix(s, "K"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(s, "KiB")
+		s = strings.TrimSuffix(s, "KB")
+		s = strings.TrimSuffix(s, "K")
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	return n * mult, err
+}
+
+// startProfile enables CPU profiling to DSH_PROFILE (heap snapshot to
+// DSH_PROFILE.mem on stop) when set; otherwise a no-op.
+func startProfile() func() {
+	path := os.Getenv("DSH_PROFILE")
+	if path == "" {
+		return func() {}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return func() {}
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		f.Close()
+		return func() {}
+	}
+	return func() {
+		pprof.StopCPUProfile()
+		if hf, err := os.Create(path + ".mem"); err == nil {
+			_ = pprof.WriteHeapProfile(hf)
+			hf.Close()
+		}
+		f.Close()
 	}
 }
 

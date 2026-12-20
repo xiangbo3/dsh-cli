@@ -20,6 +20,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +32,7 @@ import (
 	"dsh-cli/internal/app"
 	"dsh-cli/internal/client"
 	"dsh-cli/internal/config"
+	"dsh-cli/internal/textutil"
 )
 
 const (
@@ -36,6 +40,7 @@ const (
 	tokenDeadline   = 90 * time.Second       // boot cap: token or bind, whichever settles first
 	readyDeadline   = 20 * time.Second       // bind after the token print
 	readyPoll       = 300 * time.Millisecond // bind-probe pace (watchReady, waitReady)
+	pollMax         = 1 * time.Second        // idle-probe backoff cap (pump, ready polls)
 	tokenGrace      = 2 * time.Second        // ready-without-token: grace for a still-draining token line
 	checkDeadline   = 15 * time.Second       // live-host credential pre-check
 	stopGrace       = 3 * time.Second        // SIGTERM → SIGKILL
@@ -43,6 +48,9 @@ const (
 	tailBytes       = 512
 	outCap          = 1 << 16
 	pollInterval    = 100 * time.Millisecond
+	logKeep         = 3           // webhost-*.log files kept per data dir
+	healWindow      = time.Minute // self-heal crash-loop window
+	healMax         = 3           // self-heals allowed inside the window
 )
 
 // Env overrides: DSH_BIN names the dsh launcher explicitly; a non-empty
@@ -69,7 +77,39 @@ type Host struct {
 var (
 	curMu   sync.Mutex
 	current *Host // the live child of THIS dsh-cli (nil = none)
+
+	// probeClient serves every webhost probe (index, gate, up): one
+	// client for the package instead of a per-call one rebuilding the
+	// pool and the TLS state.
+	probeClient = &http.Client{Timeout: probeTimeout}
+
+	// heal window: the relaunch attempts of the last healWindow (a child
+	// that dies in a loop is a broken install, not a blip).
+	healMu    sync.Mutex
+	healTimes []time.Time
 )
+
+// pace doubles the idle probe interval (base → max) and resets on fresh
+// information: the boot probes stay responsive when the child is busy
+// and idle cheaply when it is not.
+type pace struct {
+	base time.Duration
+	max  time.Duration
+	cur  time.Duration
+}
+
+func (p *pace) next() time.Duration {
+	if p.cur == 0 {
+		p.cur = p.base
+	} else if p.cur*2 <= p.max {
+		p.cur *= 2
+	} else {
+		p.cur = p.max
+	}
+	return p.cur
+}
+
+func (p *pace) reset() { p.cur = 0 }
 
 // Pid is the child process id (0 when not running).
 func (h *Host) Pid() int {
@@ -105,13 +145,28 @@ func StopAll() {
 	}
 }
 
-// SaveToken persists the captured launch token to the config and drops
-// the stored exchange cookie (the fresh host process knows no cookie of
-// the dead one; a kept cookie would cost the next boot a rejected dial).
-// Best-effort: a read-only home must not block the boot.
-func SaveToken(tok string) {
+// Stop ends whatever loopback web listens on base (this dsh-cli's child
+// or a sibling's) — the standalone --stop-web path. A base that listens
+// to nothing reports (false, nil), not an error.
+func Stop(base string) (bool, error) {
+	if !loopbackBase(base) {
+		return false, fmt.Errorf("%s is not a loopback base", base)
+	}
+	if !up(base) && !bound(base) {
+		return false, nil
+	}
+	return true, killWeb(base)
+}
+
+// SaveToken persists the captured launch token to the config (bound to
+// the base that printed it) and drops the stored exchange cookie (the
+// fresh host process knows no cookie of the dead one; a kept cookie
+// would cost the next boot a rejected dial). Best-effort: a read-only
+// home must not block the boot.
+func SaveToken(tok, base string) {
 	c := config.Load()
 	c.Token = tok
+	c.TokenFor = base
 	c.Cookie = ""
 	c.CookieFor = ""
 	_ = config.Save(c)
@@ -199,12 +254,16 @@ func launch(base string, restarted bool) (*Host, string, error) {
 	port := portOf(u)
 	logPath := "" // best-effort: an unresolvable home still launches (no log)
 	if dir, err := config.DataDir(); err == nil {
-		logPath = dir + "/webhost-" + port + ".log"
+		// The pid keeps concurrent dsh-cli launches from truncating (and
+		// replacing each other's token line in) one shared port-keyed
+		// log while a sibling's child is still booting.
+		logPath = fmt.Sprintf("%s/webhost-%s-%d.log", dir, port, os.Getpid())
+		rotateLogs(dir) // a crashed/relaunched server leaves one log per pid
 	}
 	// 0600: the log carries the launch token line.
 	childF, ferr := os.OpenFile(logPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if ferr != nil && logPath != "" {
-		logPath = "" // fall back to /dev/null
+	if ferr != nil {
+		logPath = "" // unresolvable dir or unwritable data dir: no log
 		childF, ferr = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
 	if ferr != nil {
@@ -313,7 +372,7 @@ func launch(base string, restarted bool) (*Host, string, error) {
 		return nil, "", fmt.Errorf("dsh web answered no probe within %s after printing its token: %s", readyDeadline, h.tail())
 	}
 	if tokSeen {
-		SaveToken(tok)
+		SaveToken(tok, base)
 		// The child is a fresh process: the token the shared conn still
 		// holds (stored or pre-checked) is its dead predecessor's.
 		// Install the fresh token and drop the dead cookie at once, so a
@@ -326,7 +385,68 @@ func launch(base string, restarted bool) (*Host, string, error) {
 	curMu.Lock()
 	current = h
 	curMu.Unlock()
+	go h.selfHeal() // mid-run death: relaunch (the boot deaths are launch's)
 	return h, tok, nil
+}
+
+// selfHeal relaunches the child when it dies mid-run — a server crash
+// after the session is up (the boot-time deaths are launch's own). The
+// client's reconnect ladder resumes on the fresh host; its fresh token
+// is installed on the shared conn by the relaunch. A deliberate Stop or
+// a host a newer launch replaced does not heal.
+func (h *Host) selfHeal() {
+	<-h.done
+	if h.stopped.Load() {
+		return // Stop/StopAll ended it
+	}
+	curMu.Lock()
+	if current != h {
+		curMu.Unlock()
+		return // replaced: a newer launch owns the port
+	}
+	curMu.Unlock()
+	if !healAllowed() {
+		return // crash loop: stop relaunching
+	}
+	// Let the port free: a graceful exit holds it briefly, and a sibling
+	// dsh-cli may be racing for it (Connect then pre-checks the live one).
+	dl := time.Now().Add(freePortTimeout)
+	for bound(h.base) && time.Now().Before(dl) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	go func() {
+		// The stored token must still belong to this base (a sibling
+		// dsh-cli on another URL may have re-bound it): an explicit
+		// $DSH_LAUNCH_TOKEN passes, a foreign one is withheld and the
+		// fresh child prints its own.
+		c := config.Load()
+		if _, _, err := Connect(h.base, app.StoredToken(&c, h.base), true); err != nil {
+			fmt.Fprintf(os.Stderr, "dsh-cli: web self-heal: %v\n", err)
+		}
+	}()
+}
+
+// healAllowed records one self-heal attempt and reports whether it fits
+// the crash-loop window (healMax attempts per healWindow).
+func healAllowed() bool {
+	now := time.Now()
+	healMu.Lock()
+	defer healMu.Unlock()
+	// healTimes is oldest→newest: the first recent stamp bounds the
+	// stale head, the rest of the slice (newer) is recent.
+	keep := len(healTimes)
+	for i, t := range healTimes {
+		if now.Sub(t) < healWindow {
+			keep = i
+			break
+		}
+	}
+	healTimes = healTimes[keep:]
+	if len(healTimes) >= healMax {
+		return false
+	}
+	healTimes = append(healTimes, now)
+	return true
 }
 
 // pump tails the child's log file into the capped buffer and emits the
@@ -336,8 +456,13 @@ func (h *Host) pump(f *os.File) {
 	defer f.Close()
 	var off int64
 	buf := make([]byte, 64*1024)
+	var idle = pace{base: pollInterval, max: pollMax}
 	for {
-		if tok := h.drain(f, &off, buf); tok != "" {
+		tok, got := h.drain(f, &off, buf)
+		if got > 0 {
+			idle.reset()
+		}
+		if tok != "" {
 			h.emit(tok)
 			return
 		}
@@ -348,24 +473,24 @@ func (h *Host) pump(f *os.File) {
 			return
 		default:
 		}
-		time.Sleep(pollInterval)
+		time.Sleep(idle.next())
 	}
 }
 
 // drain reads the log's new bytes into the capped buffer and reports a
-// fully printed launch token ("" = none yet).
-func (h *Host) drain(f *os.File, off *int64, buf []byte) string {
+// fully printed launch token plus the bytes it read ("" = none yet).
+func (h *Host) drain(f *os.File, off *int64, buf []byte) (string, int) {
 	st, err := f.Stat()
 	if err != nil || st.Size() <= *off {
-		return ""
+		return "", 0
 	}
 	if _, err := f.Seek(*off, 0); err != nil {
-		return ""
+		return "", 0
 	}
 	n, _ := f.Read(buf)
 	*off += int64(n)
 	if n <= 0 {
-		return ""
+		return "", 0
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -373,7 +498,7 @@ func (h *Host) drain(f *os.File, off *int64, buf []byte) string {
 		_ = h.out.Next(h.out.Len() - (outCap - n))
 	}
 	h.out.Write(buf[:n])
-	return h.scan()
+	return h.scan(), n
 }
 
 // scan extracts the launch token from the buffer: the first ?token= whose
@@ -416,12 +541,11 @@ func isTokByte(c byte) bool {
 // answer — an un-gated old build's 200, a transport blip — reports
 // false and settles the launch token-less.
 func gatedIndex(base string) bool {
-	hc := &http.Client{Timeout: probeTimeout}
 	req, err := http.NewRequest(http.MethodGet, base+"/", nil)
 	if err != nil {
 		return false
 	}
-	resp, err := hc.Do(req)
+	resp, err := probeClient.Do(req)
 	if err != nil {
 		return false
 	}
@@ -432,14 +556,15 @@ func gatedIndex(base string) bool {
 	if resp.StatusCode != http.StatusUnauthorized {
 		return false
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
-	return strings.Contains(string(body), client.GateMarker)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, client.GateProbeBytes))
+	return client.IsGatedBody(body)
 }
 
 // waitReady polls the index until any HTTP response (a gated build
-// answers 401 bare; both prove the bind).
+// answers 401 bare; both prove the bind), backing off while idle.
 func (h *Host) waitReady() bool {
 	dl := time.Now().Add(readyDeadline)
+	var idle = pace{base: readyPoll, max: pollMax}
 	for time.Now().Before(dl) {
 		select {
 		case <-h.done:
@@ -449,16 +574,18 @@ func (h *Host) waitReady() bool {
 		if up(h.base) {
 			return true
 		}
-		time.Sleep(readyPoll)
+		time.Sleep(idle.next())
 	}
 	return up(h.base)
 }
 
 // watchReady closes ch once base first answers a probe (up counts a
-// timeout as up, like waitReady). It ends without a verdict when the
-// child exits — the caller's done arm settles the outcome.
+// timeout as up, like waitReady), backing off while idle. It ends
+// without a verdict when the child exits — the caller's done arm settles
+// the outcome.
 func watchReady(base string, done <-chan struct{}, ch chan<- struct{}) {
 	defer close(ch)
+	var idle = pace{base: readyPoll, max: pollMax}
 	for {
 		if up(base) {
 			return
@@ -466,7 +593,7 @@ func watchReady(base string, done <-chan struct{}, ch chan<- struct{}) {
 		select {
 		case <-done:
 			return
-		case <-time.After(readyPoll):
+		case <-time.After(idle.next()):
 		}
 	}
 }
@@ -494,12 +621,24 @@ func (h *Host) Stop() {
 // fast exit reaches the caller); the buffer is the /dev/null fallback.
 func (h *Host) tail() string {
 	if h.logPath != "" {
-		if b, err := os.ReadFile(h.logPath); err == nil && len(b) > 0 {
-			s := string(b)
-			if len(s) > tailBytes {
-				s = "…" + s[len(s)-tailBytes:]
+		// Read only the tail window (a server that chatted for weeks
+		// must not cost every failure report an O(file) allocation).
+		if f, err := os.Open(h.logPath); err == nil {
+			defer f.Close()
+			if st, serr := f.Stat(); serr == nil && st.Size() > 0 {
+				off := int64(0)
+				if n := st.Size(); n > tailBytes {
+					off = n - tailBytes
+				}
+				b := make([]byte, st.Size()-off)
+				if _, rerr := f.ReadAt(b, off); rerr == nil || rerr == io.EOF {
+					s := string(b)
+					if off > 0 {
+						s = "…" + s
+					}
+					return strings.TrimSpace(maskToken(s))
+				}
 			}
-			return strings.TrimSpace(s)
 		}
 	}
 	h.mu.Lock()
@@ -508,7 +647,59 @@ func (h *Host) tail() string {
 	if len(s) > tailBytes {
 		s = "…" + s[len(s)-tailBytes:]
 	}
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(maskToken(s))
+}
+
+// maskTokenRe matches a launch token riding in child output after
+// "token=" (the printed app URL's query, or a bare key=value line).
+var maskTokenRe = regexp.MustCompile(`(token=)[A-Za-z0-9_+\-]+`)
+
+// maskToken redacts the launch token from a failure report: the report
+// goes to stderr and captured pipes, and the token stands for the whole
+// account (W3: leaked into an error string). Child chatter can carry
+// terminal control bytes, so the report is control-stripped as well (G1).
+func maskToken(s string) string {
+	s = maskTokenRe.ReplaceAllString(s, "${1}…")
+	return textutil.StripControl(s)
+}
+
+// rotateLogs keeps the newest logKeep webhost-*.log files in dir: a
+// crashed or relaunched server leaves one per pid, and without a cap the
+// data dir fills with dead logs. The live log is the newest (its mtime
+// moves as the child writes), so it always survives.
+func rotateLogs(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var logs []logFile
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if !strings.HasPrefix(n, "webhost-") || !strings.HasSuffix(n, ".log") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		logs = append(logs, logFile{name: n, modTime: fi.ModTime()})
+	}
+	if len(logs) <= logKeep {
+		return
+	}
+	sort.Slice(logs, func(i, j int) bool { return logs[i].modTime.After(logs[j].modTime) })
+	for _, l := range logs[logKeep:] {
+		_ = os.Remove(filepath.Join(dir, l.name))
+	}
+}
+
+// logFile is one webhost log's name and mtime (DirEntry carries no mtime).
+type logFile struct {
+	name    string
+	modTime time.Time
 }
 
 // killWeb ends whatever listens on base's port (the live web — ours or
@@ -521,7 +712,10 @@ func killWeb(base string) error {
 		// lsof missing (or unreadable): the broad fallback, then poll.
 		// The pattern carries the port so a dsh web on another port
 		// survives.
-		if pk := exec.Command("pkill", "-f", "dsh web( --port "+port+")?"); pk.Run() != nil && len(pids) == 0 {
+		// The port clause is mandatory: an optional group in an
+		// unanchored ERE restricts nothing and would SIGTERM every
+		// 'dsh web' process of the user.
+		if pk := exec.Command("pkill", "-f", "dsh web.*--port "+port+"( |$)"); pk.Run() != nil && len(pids) == 0 {
 			return fmt.Errorf("no lsof and pkill found no dsh web: %w", lerr)
 		}
 	}
@@ -580,12 +774,11 @@ func bound(base string) bool {
 // timedOut (the TCP connect got a socket but no answer within
 // probeTimeout — a hung host).
 func upProbe(base string) (up, timedOut bool) {
-	hc := &http.Client{Timeout: probeTimeout}
 	req, err := http.NewRequest(http.MethodGet, base+"/", nil)
 	if err != nil {
 		return false, false
 	}
-	resp, err := hc.Do(req)
+	resp, err := probeClient.Do(req)
 	if err != nil {
 		var ue *url.Error
 		return false, errors.As(err, &ue) && ue.Timeout()

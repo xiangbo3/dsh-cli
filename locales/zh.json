@@ -1,5 +1,5 @@
 {
-  "_version": "1.0.56",
+  "_version": "1.0.57",
   "addmodel.adding": "  正在添加…",
   "addmodel.hint": "  已勾选 %d 个 · ↑↓ 选择 · space 切换 · enter 添加 · esc 关闭",
   "addmodel.title": "添加模型 · %s",
@@ -281,7 +281,9 @@
   "verb.wiring": "接线",
   "verb.working": "干活",
   "webhost.launched": "dsh web 未运行——已自动启动（pid %d，%s）；dsh-cli 退出后继续运行",
+  "webhost.notRunning": "%s 上没有在运行的 dsh web",
   "webhost.restarted": "已保存的鉴权被拒——已重启 dsh web（pid %d，%s）；dsh-cli 退出后继续运行",
+  "webhost.stopped": "已停止 %s 上的 dsh web",
   "ws.add.row": "添加工作区",
   "ws.added": "工作区 + %s",
   "ws.archived": "会话已归档（列表中隐藏）",

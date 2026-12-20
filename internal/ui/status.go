@@ -307,10 +307,12 @@ func priceValue(raw string) (float64, bool) {
 	return v, true
 }
 
-// tokText formats one counter set the way the bottom line does, with the
-// cost in parens when prices are set.
+// tokText formats one counter set the way the bottom line does (the
+// cache volumes folded into the input side), with the cost in parens
+// when prices are set.
 func (s *statusModal) tokText(t usage.Totals, inPrice, outPrice float64) string {
-	txt := s.loc.T("status.ov.tok", compactInt(int64(t.In)), compactInt(int64(t.Out)))
+	in, out := t.Display()
+	txt := s.loc.T("status.ov.tok", compactInt(int64(in)), compactInt(int64(out)))
 	if c := costText(t, inPrice, outPrice); c != "" {
 		txt += s.loc.T("status.cost", c)
 	}
@@ -318,13 +320,15 @@ func (s *statusModal) tokText(t usage.Totals, inPrice, outPrice float64) string 
 }
 
 // costText is one counter set's cost at the per-million input / output
-// prices ("" when neither is set): in*inPrice/1M + out*outPrice/1M;
-// whole at 100+, one decimal at 1+, two below that.
+// prices ("" when neither is set): in*inPrice/1M + out*outPrice/1M with
+// the cache folded into in like the shown token values; whole at 100+,
+// one decimal at 1+, two below that.
 func costText(t usage.Totals, inPrice, outPrice float64) string {
 	if inPrice <= 0 && outPrice <= 0 {
 		return ""
 	}
-	cost := float64(t.In)*inPrice/1e6 + float64(t.Out)*outPrice/1e6
+	in, out := t.Display()
+	cost := float64(in)*inPrice/1e6 + float64(out)*outPrice/1e6
 	if cost <= 0 {
 		return ""
 	}

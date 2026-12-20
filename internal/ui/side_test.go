@@ -55,6 +55,7 @@ func TestSessionListCardSurface(t *testing.T) {
 	a := app.New(newFakeHost(t).URL)
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	if m.th.CCardBG == "" {
 		t.Skip("theme has no card surface in this profile")
 	}
@@ -81,6 +82,7 @@ func TestSideSearchFilter(t *testing.T) {
 	a := app.New(newFakeHost(t).URL)
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	m.st.SetSessions([]protocol.SessionSummary{
 		{SessionId: "s1", Cwd: "/tmp/alpha"},
 		{SessionId: "s2", Cwd: "/tmp/beta"},
@@ -129,6 +131,7 @@ func TestSideArrowSelection(t *testing.T) {
 	a := app.New("http://127.0.0.1:3999")
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	m.splashOff = true
 	m.st.SetSessions([]protocol.SessionSummary{
 		{SessionId: "s1"}, {SessionId: "s2"}, {SessionId: "s3"},
@@ -182,6 +185,7 @@ func TestSessionWindowSpaceSelect(t *testing.T) {
 	a := app.New("http://127.0.0.1:3999")
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	m.splashOff = true
 	m.st.SetSessions([]protocol.SessionSummary{
 		{SessionId: "s1"}, {SessionId: "s2"}, {SessionId: "s3"},
@@ -256,6 +260,7 @@ func TestSessionWindowKeys(t *testing.T) {
 	a := app.New("http://127.0.0.1:3999")
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	m.splashOff = true
 	m.st.SetSessions([]protocol.SessionSummary{
 		{SessionId: "s1", Cwd: "/tmp/alpha"},
@@ -411,6 +416,7 @@ func TestSessionWindowCardSurface(t *testing.T) {
 	a := app.New(newFakeHost(t).URL)
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	if m.th.CCardBG == "" {
 		t.Skip("theme has no card surface in this profile")
 	}
@@ -444,6 +450,7 @@ func TestSessionWindowWorkspaceScope(t *testing.T) {
 	a := app.New("http://127.0.0.1:3999")
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	m.st.SetWorkspaces([]protocol.WorkspaceView{
 		{WorkspaceId: "w1", Path: "/tmp/a", Title: "alpha", SessionIds: []string{"s1", "s2"}},
 		{WorkspaceId: "w2", Path: "/tmp/b", Title: "beta", SessionIds: []string{"s3"}},
@@ -507,6 +514,7 @@ func TestSessionWindowScopeFallback(t *testing.T) {
 	a := app.New("http://127.0.0.1:3999")
 	a.Start(ctx)
 	m := NewModel(a)
+	awaitBaseline(m.st)
 	m.st.SetSessions([]protocol.SessionSummary{
 		{SessionId: "s1", Cwd: "/tmp/a"},
 		{SessionId: "s2", Cwd: "/tmp/b"},

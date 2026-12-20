@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,10 +45,16 @@ type App struct {
 	// not stack concurrent or back-to-back re-baselines.
 	rebBusy atomic.Bool
 	// catchMu guards catchAt, the per-session rate limit of the
-	// stream-gap tail merges (catchUpGap).
-	catchMu sync.Mutex
-	catchAt map[string]time.Time
-	rebLast atomic.Int64 // unixmilli of the last re-baseline start
+	// stream-gap tail merges (catchUpGap); catchBusy bounds the
+	// fan-out itself (one merge in flight, ids are server-chosen).
+	catchMu   sync.Mutex
+	catchAt   map[string]time.Time
+	catchBusy atomic.Bool
+	// catchPending records a gap reported while a merge was in flight,
+	// so the hole is re-fetched when the current merge lands instead
+	// of waiting for a second gap report that may never come.
+	catchPending map[string]bool
+	rebLast      atomic.Int64 // unixmilli of the last re-baseline start
 
 	// Roster-refresh coalescing (user actions): one fetch in flight and at
 	// most one per 2s, so a rename/fork/create burst cannot stack concurrent
@@ -85,6 +92,20 @@ func NewWith(base, token string) *App {
 	return a
 }
 
+// StoredToken returns the config-persisted launch token when it may be
+// used against base: an empty issuer record (a pre-binding capture) is
+// accepted once and re-stamped by the first exchange save; a token bound
+// to another base is withheld (the cookie's CookieFor gate, mirrored).
+func StoredToken(c *config.Config, base string) string {
+	if c.Token == "" {
+		return ""
+	}
+	if c.TokenFor != "" && client.TrimBase(c.TokenFor) != client.TrimBase(base) {
+		return ""
+	}
+	return c.Token
+}
+
 // wireAuth installs the shared connection credentials: the launch token
 // (explicit, else stored) and the stored cookie when it binds to this
 // base; a successful exchange persists token + cookie back to the
@@ -93,7 +114,11 @@ func (a *App) wireAuth(base, token string) {
 	conn := a.cli.Conn()
 	c := config.Load()
 	if token == "" {
-		token = c.Token
+		// A stored token belongs to the base that printed it (same gate
+		// as the cookie's): repointing the URL must not ship the old
+		// host's whole-account credential into the new host's query.
+		// A --token/$DSH_LAUNCH_TOKEN value is explicit and skips this.
+		token = StoredToken(&c, a.cli.BaseURL())
 	}
 	if token != "" {
 		conn.SetToken(token)
@@ -104,6 +129,7 @@ func (a *App) wireAuth(base, token string) {
 	conn.SetCookieSaver(func(tok, cookie string) {
 		c := config.Load()
 		c.Token = tok
+		c.TokenFor = a.cli.BaseURL()
 		c.Cookie = cookie
 		c.CookieFor = a.cli.BaseURL()
 		if err := config.Save(c); err != nil {
@@ -462,7 +488,13 @@ func (a *App) LoadOlder(ctx context.Context, id string, beforeSeq int64) {
 func (a *App) Rebaseline(ctx context.Context) {
 	// A re-baseline follows a host (re)connect: the preset table is
 	// process-level state the next host may answer differently, so drop
-	// the cache and let the next cycle re-read it.
+	// the cache and let the next cycle re-read it. The describe mirror
+	// gets the same rule — a replaced host must not keep showing the
+	// dead one's version/cwd/provider (best effort: a failed re-read
+	// keeps the last known snapshot rather than blanking the face).
+	if h, err := a.cli.Describe(ctx); err == nil {
+		a.st.SetHost(h)
+	}
 	a.st.SetPermissionCatalog(nil, false)
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -481,15 +513,38 @@ func (a *App) Rebaseline(ctx context.Context) {
 // still runs. Per-session rate limit so a flapping stream cannot farm
 // History calls.
 func (a *App) catchUpGap(id string, gapBefore int64) {
+	// One catch-up in flight process-wide (the ids are server-chosen:
+	// their count must not multiply 16 MiB-capable History fetches and
+	// goroutines). A gap reported during a merge is remembered and
+	// re-fetched when that merge lands.
+	if !a.catchBusy.CompareAndSwap(false, true) {
+		a.catchMu.Lock()
+		if a.catchPending == nil {
+			a.catchPending = map[string]bool{}
+		}
+		a.catchPending[id] = true
+		a.catchMu.Unlock()
+		return
+	}
 	a.catchMu.Lock()
 	if a.catchAt == nil {
 		a.catchAt = map[string]time.Time{}
 	}
 	if t, ok := a.catchAt[id]; ok && time.Since(t) < 5*time.Second {
 		a.catchMu.Unlock()
+		a.catchBusy.Store(false)
 		return
 	}
 	a.catchAt[id] = time.Now()
+	if len(a.catchAt) > 512 {
+		// The keys are server-chosen ids: prune the stale gates so a
+		// host minting fresh ids cannot grow the map forever.
+		for sid, t := range a.catchAt {
+			if sid != id && time.Since(t) > 10*time.Minute {
+				delete(a.catchAt, sid)
+			}
+		}
+	}
 	a.catchMu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.background(), 10*time.Second)
@@ -497,10 +552,17 @@ func (a *App) catchUpGap(id string, gapBefore int64) {
 		resp, err := a.cli.History(ctx, id, 0, historyPageSize)
 		if err != nil || len(resp.Events) == 0 || resp.Events[0].Event.Seq > gapBefore+1 {
 			a.RebaselineThrottled()
-			return
-		}
-		if fresh := a.st.MergeTail(id, resp); fresh > 0 {
+		} else if fresh := a.st.MergeTail(id, resp); fresh > 0 {
 			a.RebaselineThrottled()
+		}
+		// Re-fetch any gap reported during the merge, then release.
+		a.catchMu.Lock()
+		pending := a.catchPending
+		a.catchPending = nil
+		a.catchMu.Unlock()
+		a.catchBusy.Store(false)
+		for pid := range pending {
+			a.catchUpGap(pid, 0)
 		}
 	}()
 }
@@ -688,9 +750,7 @@ func (a *App) ConnectWorkspace(ctx context.Context, workspaceID string) (string,
 	for _, r := range rows {
 		for _, sid := range ws.SessionIds {
 			if sid == r.Id && r.Blank {
-				if a.st.SeedCwd(sid, ws.Path) {
-					a.st.PushDirty()
-				}
+				a.st.SeedCwd(sid, ws.Path) // pushes dirty itself when it seeds
 				a.st.SeedWorkspace(sid, ws.WorkspaceId)
 				return sid, nil
 			}
@@ -700,9 +760,7 @@ func (a *App) ConnectWorkspace(ctx context.Context, workspaceID string) (string,
 	if err != nil {
 		return "", err
 	}
-	if a.st.SeedCwd(id, ws.Path) {
-		a.st.PushDirty()
-	}
+	a.st.SeedCwd(id, ws.Path)
 	return id, nil
 }
 
@@ -780,9 +838,17 @@ func (a *App) PermissionCatalog(ctx context.Context) []protocol.PermissionOption
 	return cat.Options
 }
 
-// Cancel stops the active turn.
+// Cancel stops the active turn. A cancelled turn ends its pending
+// interactions host-side, but the new dialect publishes no question/resolved
+// frame and the approval may never see a decided frame, so the parked
+// popups are dropped here — a phantom ask would otherwise shadow the real
+// approval gate forever (the strip claiming "question waiting" too).
 func (a *App) Cancel(ctx context.Context, id string) error {
-	return a.cli.Cancel(ctx, id)
+	if err := a.cli.Cancel(ctx, id); err != nil {
+		return err
+	}
+	a.st.QuestionsCleared(id)
+	return nil
 }
 
 // Rename sets the session title.
@@ -989,6 +1055,11 @@ func (a *App) pumpFrames(ctx context.Context) {
 	}
 }
 
+// pumpPanicLog caps the pump fence's stack dumps: a panic repeating
+// every frame would flood stderr; the first few carry the stack (the
+// ui package's fence.go applies the same rule).
+var pumpPanicLog atomic.Int64
+
 // protect runs one pump iteration under a panic fence. These goroutines
 // live while bubbletea holds the alt-screen: an unrecovered panic would
 // take the process down with the terminal still garbled. One frame that
@@ -998,6 +1069,9 @@ func (a *App) protect(name string, f func()) {
 	defer func() {
 		if p := recover(); p != nil {
 			fmt.Fprintf(os.Stderr, "dsh-cli: %s pump recovered from panic: %v\n", name, p)
+			if pumpPanicLog.Add(1) <= 5 {
+				debug.PrintStack()
+			}
 			a.st.Notify(core.Notice{Level: "warn", Text: fmt.Sprintf("internal error in %s pump (rebaselining)", name)})
 			a.RebaselineThrottled()
 		}
@@ -1050,16 +1124,32 @@ func (a *App) pumpDrops(ctx context.Context) {
 func (a *App) handleFrame(ctx context.Context, fr client.DownlinkFrame) {
 	switch fr.Kind {
 	case protocol.FMuxEvent:
-		ev, err := protocol.DecodeMuxEvent(fr.Payload)
-		if err != nil {
+		// The re-emit layer carries decoded events; only the legacy
+		// dialect falls to the payload.
+		var ev *protocol.SessionEvent
+		sid := fr.Sess
+		if fr.Event != nil {
+			ev = fr.Event
+		} else {
+			dec, err := protocol.DecodeMuxEvent(fr.Payload)
+			if err != nil {
+				return
+			}
+			sid = dec.SessionId
+			ev = &dec.Event
+		}
+		if fr.Chunk != nil {
+			// Pre-decoded streaming delta: the fold takes it straight
+			// (chunk events carry no usage and open no gaps).
+			a.st.Chunk(sid, fr.Turn, fr.Step, ev.Time, fr.Chunk)
 			return
 		}
-		_, usage, gapSeq := a.st.Event(ev.SessionId, &ev.Event)
+		_, usage, gapSeq := a.st.Event(sid, ev)
 		if usage != nil {
-			a.recordUsage(ev.SessionId, &ev.Event, usage)
+			a.recordUsage(sid, ev, usage)
 		}
 		if gapSeq > 0 {
-			a.catchUpGap(ev.SessionId, gapSeq)
+			a.catchUpGap(sid, gapSeq)
 		}
 	case protocol.FMuxSubscribed:
 		v, err := protocol.DecodeMuxSubscribed(fr.Payload)

@@ -37,7 +37,7 @@ var newRoutes = map[string]newRoute{
 	"session.history":     {"session/page", "page"},
 	"subagent.history":    {"session/page", "subpage"},
 	"session.prompt":      {"session/prompt", "prompt"},
-	"session.models":      {"session/modelCatalog", "models"},
+	"session.models":      {"models/catalog", wrapNone},
 	"session.search":      {"session/search", wrapRequest},
 	"session.create":      {"session/create", wrapRequest},
 	"session.cancel":      {"session/cancel", wrapRequest},
@@ -48,9 +48,10 @@ var newRoutes = map[string]newRoute{
 	"session.attachment":  {"session/attachment", wrapRequest},
 	"subagent.list":       {"subagents/list", "top"},
 	"subagent.prompt":     {"subagents/prompt", wrapRequest},
-	// The upgraded gateway renamed the interrupt endpoint; the args are
-	// composed in newArgs (the wrap slot is not consulted for it).
-	"subagent.interrupt":            {"subagents/interruptByParent", wrapNone},
+	// 0.3 renamed the interrupt endpoint (and cut the args to the child
+	// id alone); the args are composed in newArgs (the wrap slot is not
+	// consulted for it), and 0.2's spelling falls back via gen02Routes.
+	"subagent.interrupt":            {"subagents/interruptByUser", wrapNone},
 	"workspace.create":              {"workspace/create", wrapRequest},
 	"workspace.rename":              {"workspace/rename", wrapRequest},
 	"workspace.delete":              {"workspace/delete", wrapRequest},
@@ -65,7 +66,7 @@ var newRoutes = map[string]newRoute{
 	"agentPreset.select":    {"agentPresets/select", wrapNone},
 	"host.listDirectory":    {"directoryPicker/list", "path"},
 	"host.createDirectory":  {"directoryPicker/createDirectory", "path"},
-	"host.openPath":         {"session/openWorkspacePath", wrapRequest},
+	"host.openPath":         {"desktopFiles/open", wrapRequest},
 	"host.pickDirectory":    {"directoryPicker/pick", wrapNone},
 	"settings.describe":     {"settings/describe", "top"},
 	"settings.openDocument": {"settings/openSettingsDocument", wrapNone},
@@ -88,6 +89,33 @@ var newRoutes = map[string]newRoute{
 	"goal.clear":         {"goals/clear", "goalRef"},
 }
 
+// gen02Routes names the same calls on the cookie-gated 0.2 build: 0.3
+// renamed these routes (out of the session namespace, and the subagent
+// interrupt across the two directions). A new-dialect call that 404s
+// retries once under the old name, so one client speaks both gated
+// generations; the dotted legacy wire (call's mirror fallback) still
+// covers the bearer build.
+var gen02Routes = map[string]newRoute{
+	"session.models":     {"session/modelCatalog", wrapNone},
+	"subagent.interrupt": {"subagents/interruptByParent", "top"},
+	"host.openPath":      {"session/openWorkspacePath", wrapRequest},
+}
+
+// genericArgs builds the {args:…} payload for one gen02Routes entry.
+// Only the table's generic wraps are needed: the 0.2 spellings kept the
+// old parameter names (interruptByParent takes the full old payload,
+// while the 0.3 interruptByUser trimmed down to the child id alone).
+func genericArgs(route newRoute, rawPayload []byte) ([]byte, error) {
+	switch route.wrap {
+	case wrapNone:
+		return []byte(`{"args":{}}`), nil
+	case "top":
+		return json.Marshal(map[string]any{"args": json.RawMessage(rawPayload)})
+	default: // wrapRequest and kin: {<wrap>: payload}
+		return json.Marshal(map[string]any{"args": map[string]any{route.wrap: json.RawMessage(rawPayload)}})
+	}
+}
+
 // newArgs builds the new payload ({args: …}) for one old payload.
 // rpcId is the envelope id of this call (the prompt requestId reuses it:
 // the host echoes it into the user message source, and the text-based
@@ -101,17 +129,11 @@ func newArgs(method string, rawPayload []byte, rpcId string) ([]byte, error) {
 		// maps onto it; the facade ignores the session).
 		return []byte(`{"args":{}}`), nil
 	case "llm.discoverModels":
-		var p struct {
-			SettingsNs string                   `json:"settingsNs"`
-			Request    protocol.DiscoverRequest `json:"request"`
-		}
+		var p protocol.DiscoverArgs
 		if err := json.Unmarshal(rawPayload, &p); err != nil {
 			return nil, err
 		}
-		return json.Marshal(map[string]any{"args": map[string]any{
-			"settingsNs": p.SettingsNs,
-			"request":    p.Request,
-		}})
+		return json.Marshal(map[string]any{"args": p})
 	case "session.history":
 		var p struct {
 			SessionId   string `json:"sessionId"`
@@ -121,43 +143,37 @@ func newArgs(method string, rawPayload []byte, rpcId string) ([]byte, error) {
 		if err := json.Unmarshal(rawPayload, &p); err != nil {
 			return nil, err
 		}
-		req := map[string]any{
-			"address": map[string]any{"kind": "session", "sessionId": p.SessionId},
-			// throughSeq starts as the placeholder the cursor patcher
-			// replaces (the page endpoint requires the field to ride).
-			"throughSeq": 0,
-		}
 		// beforeSeq 0 = the tail page; the paginate endpoint reads a
 		// zero edge as "nothing before it" (an empty page), so it rides
 		// only when the caller actually pages backwards.
-		if p.BeforeSeq > 0 {
-			req["beforeSeq"] = p.BeforeSeq
+		req := protocol.HistoryRequest{
+			Address: protocol.SessionAddress{Kind: "session", SessionId: p.SessionId},
+			// throughSeq starts as the placeholder the cursor patcher
+			// replaces (the page endpoint requires the field to ride).
+			ThroughSeq:  0,
+			BeforeSeq:   p.BeforeSeq,
+			MaxMessages: p.MaxMessages,
 		}
-		if p.MaxMessages > 0 {
-			req["maxMessages"] = p.MaxMessages
-		}
-		return json.Marshal(map[string]any{"args": map[string]any{"request": req}})
+		return json.Marshal(map[string]any{"args": protocol.HistoryArgs{Request: req}})
 	case "subagent.history":
 		var p protocol.SubagentHistoryRequest
 		if err := json.Unmarshal(rawPayload, &p); err != nil {
 			return nil, err
 		}
-		req := map[string]any{
-			"address": map[string]any{
-				"kind":            "subagent",
-				"parentSessionId": p.ParentSessionId,
-				"childSessionId":  p.ChildSessionId,
-				"mode":            p.Mode,
+		req := protocol.HistoryRequest{
+			Address: protocol.SubagentAddress{
+				Kind:            "subagent",
+				ParentSessionId: p.ParentSessionId,
+				ChildSessionId:  p.ChildSessionId,
+				Mode:            p.Mode,
 			},
-			"throughSeq": 0,
+			ThroughSeq:  0,
+			MaxMessages: p.MaxMessages,
 		}
 		if p.BeforeSeq != nil {
-			req["beforeSeq"] = *p.BeforeSeq
+			req.BeforeSeq = *p.BeforeSeq
 		}
-		if p.MaxMessages > 0 {
-			req["maxMessages"] = p.MaxMessages
-		}
-		return json.Marshal(map[string]any{"args": map[string]any{"request": req}})
+		return json.Marshal(map[string]any{"args": protocol.HistoryArgs{Request: req}})
 	case "session.prompt":
 		var p protocol.PromptRequest
 		if err := json.Unmarshal(rawPayload, &p); err != nil {
@@ -178,10 +194,10 @@ func newArgs(method string, rawPayload []byte, rpcId string) ([]byte, error) {
 		if err := json.Unmarshal(rawPayload, &p); err != nil {
 			return nil, err
 		}
+		// 0.3's interruptByUser takes the child id alone (the parent
+		// resolves host-side; strict args reject extras).
 		return json.Marshal(map[string]any{"args": map[string]any{
-			"childSessionId":  p.ChildSessionId,
-			"parentSessionId": p.ParentSessionId,
-			"mode":            "continuable",
+			"childSessionId": p.ChildSessionId,
 		}})
 	case "agentPreset.select":
 		var p struct {
@@ -322,6 +338,17 @@ func newValue(method string, value []byte) ([]byte, error) {
 	}
 }
 
+// postGated posts one no-args gated endpoint; a 404 (0.3-only name)
+// retries once under the endpoint's 0.2 spelling (gen02Routes).
+func (c *Client) postGated(ctx context.Context, endpoint, endpoint02, label string, target any) error {
+	_, err := c.post(ctx, endpoint, label, []byte(`{"args":{}}`), true, "", target)
+	if err == nil || !isNotFound(err) {
+		return err
+	}
+	_, err = c.post(ctx, endpoint02, label, []byte(`{"args":{}}`), true, "", target)
+	return err
+}
+
 // describeNew composes the host snapshot the old host answered as one
 // RPC: the new build publishes the facts across three endpoints and the
 // stream's ready frame (home).
@@ -329,11 +356,11 @@ func (c *Client) describeNew(ctx context.Context) (*protocol.HostDescription, er
 	var cat struct {
 		Default protocol.ModelSelection `json:"default"`
 	}
-	if _, err := c.post(ctx, "session/modelCatalog", "modelCatalog", []byte(`{"args":{}}`), true, "", &cat); err != nil {
+	if err := c.postGated(ctx, "models/catalog", "session/modelCatalog", "modelCatalog", &cat); err != nil {
 		return nil, fmt.Errorf("modelCatalog: %w", err)
 	}
 	var canOpen bool
-	if _, err := c.post(ctx, "session/canOpenWorkspacePath", "canOpenWorkspacePath", []byte(`{"args":{}}`), true, "", &canOpen); err != nil {
+	if err := c.postGated(ctx, "desktopFiles/canOpen", "session/canOpenWorkspacePath", "canOpenWorkspacePath", &canOpen); err != nil {
 		return nil, fmt.Errorf("canOpenWorkspacePath: %w", err)
 	}
 	var roster protocol.SessionListResponse

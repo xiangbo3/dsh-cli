@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"dsh-cli/internal/protocol"
@@ -214,6 +215,16 @@ func (c *Client) callNew(ctx context.Context, method string, rawPayload []byte, 
 		}
 	}
 	_, err = c.post(ctx, endpoint, method, newPayload, true, method, target)
+	if isNotFound(err) {
+		// The route 0.3 renamed misses on a gated 0.2 host: retry once
+		// under the old name. A remaining 404 lets call()'s legacy-wire
+		// mirror fallback take the miss on (a probe misread the build).
+		if alt, ok := gen02Routes[method]; ok {
+			if altPayload, aerr := genericArgs(alt, rawPayload); aerr == nil {
+				_, err = c.post(ctx, alt.path, method, altPayload, true, method, target)
+			}
+		}
+	}
 	return err
 }
 
@@ -282,11 +293,13 @@ func (c *Client) peekFollow(ctx context.Context, sid string) (int64, error) {
 	// A snapshot replays the whole log: long transcripts exceed the 32KiB
 	// default frame limit (the persistent stream raises it the same way).
 	conn.SetReadLimit(4 << 20)
-	body, _ := json.Marshal(map[string]any{
-		"type":     "open",
-		"streamId": "peek",
-		"endpoint": "session/follow",
-		"payload":  map[string]any{"args": map[string]any{"request": map[string]any{"address": map[string]any{"kind": "session", "sessionId": sid}}}},
+	body, _ := json.Marshal(muxMsg{
+		Type:     "open",
+		StreamId: "peek",
+		Endpoint: "session/follow",
+		Payload: mustJSON(followOpenArgs{Args: followOpenRequest{
+			Request: &followOpenReqBody{Address: followAddress{Kind: "session", SessionId: sid}},
+		}}),
 	})
 	wctx, wcancel := context.WithTimeout(ctx, 3*time.Second)
 	err = conn.Write(wctx, websocket.MessageText, body)
@@ -306,11 +319,32 @@ func (c *Client) peekFollow(ctx context.Context, sid string) (int64, error) {
 			return -1, fmt.Errorf("follow snapshot: %w", err)
 		}
 		var msg struct {
+			Type     string          `json:"type"`
 			StreamId string          `json:"streamId"`
 			Value    json.RawMessage `json:"value"`
+			Error    json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal(data, &msg) != nil || msg.StreamId != "peek" {
 			continue
+		}
+		switch msg.Type {
+		case "error":
+			// The open was rejected (unknown session, bad args): fail
+			// NOW with the host's cause. Reading on would stall until
+			// the socket deadline and report a context error that hides
+			// the real one (every history page pays this peek).
+			var f struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal(msg.Error, &f)
+			msgText := textutil.StripControl(f.Message)
+			if msgText == "" {
+				msgText = "stream rejected"
+			}
+			return -1, fmt.Errorf("follow snapshot: %s: %s", f.Code, msgText)
+		case "end":
+			return -1, fmt.Errorf("follow snapshot: stream ended without a snapshot")
 		}
 		var snap struct {
 			Type   string `json:"type"`
@@ -406,6 +440,7 @@ func (c *Client) post(ctx context.Context, endpoint, label string, payload []byt
 		}
 		if !env.Result.Ok {
 			if env.Result.Error != nil {
+				env.Result.Error.Message = textutil.StripControl(env.Result.Error.Message)
 				return nil, env.Result.Error
 			}
 			return nil, fmt.Errorf("%s: failed without error details", label)
@@ -536,22 +571,40 @@ func (c *Client) respondNew(ctx context.Context, rpcId string, value any) error 
 	case *protocol.ApprovalResponse:
 		outcome = v.Outcome
 	case protocol.QuestionAnswer:
-		outcome = map[string]any{"answers": v.Answer.Answers}
+		outcome = protocol.QuestionAnswers{Answers: v.Answer.Answers}
 	case *protocol.QuestionAnswer:
-		outcome = map[string]any{"answers": v.Answer.Answers}
+		outcome = protocol.QuestionAnswers{Answers: v.Answer.Answers}
 	default:
 		outcome = value
 	}
-	payload, err := json.Marshal(map[string]any{"args": map[string]any{
-		"clientId": clientID,
-		"eventId":  rpcId,
-		"outcome":  map[string]any{"kind": "result", "value": outcome},
+	payload, err := json.Marshal(map[string]any{"args": protocol.EventsResultArgs{
+		ClientID: clientID,
+		EventID:  rpcId,
+		Outcome:  protocol.EventsResult{Kind: "result", Value: outcome},
 	}})
 	if err != nil {
 		return err
 	}
-	if _, err := c.post(ctx, "$events/result", "respond", payload, true, "", nil); err != nil {
+	// Decode the result value as raw JSON (always succeeds whatever the
+	// shape) and check the accept receipt respondOld requires: the new
+	// gateway may ride a rejected answer inside a 200 + ok envelope, and
+	// an unchecked receipt settles the modal locally while the host is
+	// still waiting (the operator's verdict is silently lost).
+	var answer json.RawMessage
+	if _, err := c.post(ctx, "$events/result", "respond", payload, true, "", &answer); err != nil {
 		return fmt.Errorf("respond: %w", err)
+	}
+	if len(answer) > 0 {
+		var receipt struct {
+			Accepted *bool  `json:"accepted"`
+			Reason   string `json:"reason"`
+		}
+		if json.Unmarshal(answer, &receipt) == nil && receipt.Accepted != nil && !*receipt.Accepted {
+			if receipt.Reason != "" {
+				return fmt.Errorf("respond: %s", textutil.StripControl(receipt.Reason))
+			}
+			return fmt.Errorf("respond: not accepted")
+		}
 	}
 	return nil
 }
@@ -566,11 +619,26 @@ func envBool(k string) bool {
 }
 
 func snippet(s string, n int) string {
+	// G1: body bytes embedded into error strings must reach the terminal
+	// and pipes control-free (the one-shot prints and popup lines are
+	// constructed from raw response bodies).
+	s = textutil.StripControl(s)
 	s = strings.ReplaceAll(s, "\n", " ")
 	return textutil.Truncate(s, n, "…")
 }
 
+// mustJSON marshals a wire payload. A failure is a programming bug (an
+// unsupported type), not data: log the first occurrences to stderr and
+// ride on null so the frame's slot stays valid JSON.
+var mustJSONErrs atomic.Int64
+
 func mustJSON(v any) []byte {
-	b, _ := json.Marshal(v)
-	return b
+	b, err := json.Marshal(v)
+	if err == nil {
+		return b
+	}
+	if n := mustJSONErrs.Add(1); n <= 8 {
+		fmt.Fprintf(os.Stderr, "dsh-cli: mustJSON: %v\n", err)
+	}
+	return []byte("null")
 }

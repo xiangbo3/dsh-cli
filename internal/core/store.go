@@ -150,11 +150,35 @@ type Store struct {
 	// add large values the minimum ignores.
 	hostSkewMs  int64
 	skewSamples []int64
+	// lastSkewHost paces the samples: one per second of host time (the
+	// window then spans real seconds instead of a first-frame burst).
+	lastSkewHost int64
+
+	// listed marks the ids the current roster baseline (SetSessions)
+	// carries: host-listed rows are the roster itself, bounded by the
+	// host's own list — the Sess() eviction must not drop one mid-
+	// rebuild (a dropped id still sitting in the fresh order dangles:
+	// every order-consumer looks its row up in sessions).
+	listed map[string]bool
+
+	// approvalIdx maps a pending approval's stable id to its session, so
+	// ApprovalResolved (which only knows the approval id) finds the right
+	// pending frame in O(1) instead of scanning every session.
+	approvalIdx map[string]string
 
 	// rev is bumped by every pushDirty: the UI compares it to skip the
 	// transcript re-sync when a frame renders without a state mutation in
 	// between (the idle-frame short-circuit).
 	rev uint64
+
+	// snapCache memoizes the last Get snapshot: the UI asks for the
+	// active session several times per frame, and the snapshot's slice
+	// copies cost more than the state changes. Keyed by (id, rev,
+	// hostSkewMs) — skew shifts TurnStart without a rev bump.
+	snapCacheID   string
+	snapCacheRev  uint64
+	snapCacheSkew int64
+	snapCache     *Snapshot
 }
 
 // TurnEndTexter renders one turn-end toast line.
@@ -180,15 +204,17 @@ func (s *Store) formatTurnEnd(i *TurnEndInfo) string {
 // NewStore builds an empty store.
 func NewStore(base string) *Store {
 	return &Store{
-		base:       base,
-		sessions:   map[string]*Sess{},
-		workspaces: map[string]*protocol.WorkspaceView{},
-		wsBind:     map[string]string{},
-		archived:   map[string]bool{},
-		modelWin:   map[string]int{},
-		dirty:      make(chan struct{}, 64),
-		notices:    make(chan Notice, 64),
-		turnEnd:    make(chan *TurnEndInfo, 16),
+		base:        base,
+		sessions:    map[string]*Sess{},
+		workspaces:  map[string]*protocol.WorkspaceView{},
+		wsBind:      map[string]string{},
+		archived:    map[string]bool{},
+		modelWin:    map[string]int{},
+		dirty:       make(chan struct{}, 64),
+		notices:     make(chan Notice, 64),
+		turnEnd:     make(chan *TurnEndInfo, 16),
+		listed:      map[string]bool{},
+		approvalIdx: map[string]string{},
 	}
 }
 
@@ -287,9 +313,6 @@ func (s *Store) Rev() uint64 {
 	return s.rev
 }
 
-// PushDirty exposes the mutation pulse for writers outside this package.
-func (s *Store) PushDirty() { s.pushDirty() }
-
 func (s *Store) pushNotice(n Notice) {
 	// Host-shaped text (errors, reasons) arrives here from JSON: strip
 	// control runes once at the ingress so no toast path can inject ANSI/VT
@@ -321,22 +344,36 @@ func (s *Store) Connected() bool {
 // SetConnected flips downlink health.
 func (s *Store) SetConnected(up bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.connected != up {
 		s.connected = up
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
-// SetHost stores the describe snapshot.
+// SetHost stores the describe snapshot (stripped: G1 covers every host
+// string entering store state, and the mirror feeds status prints too).
 func (s *Store) SetHost(h *protocol.HostDescription) {
+	if h != nil {
+		h.Version = textutil.StripTerminal(h.Version)
+		h.Cwd = textutil.StripTerminal(h.Cwd)
+		h.Provider = textutil.StripTerminal(h.Provider)
+		h.Model = textutil.StripTerminal(h.Model)
+		h.Home = textutil.StripTerminal(h.Home)
+	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.host = h
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
-// Sess gets or registers one session row.
+// maxSessions bounds the live session rows: a long run mints one Sess
+// per event-bearing id (the roster re-baseline prunes the rest, but a
+// stream-heavy session can outrun it). Past the cap, the oldest idle
+// row (not active, not running) drops — its next event rebuilds it.
+const maxSessions = 64
+
+// Sess gets or registers one session row. Caller holds s.mu.
 func (s *Store) Sess(id string) *Sess {
 	st, ok := s.sessions[id]
 	if !ok {
@@ -349,6 +386,34 @@ func (s *Store) Sess(id string) *Sess {
 		}
 		s.sessions[id] = st
 		s.order = append(s.order, id)
+		for len(s.sessions) > maxSessions {
+			evicted := false
+			for _, oid := range s.order {
+				if oid == id || oid == s.active || s.listed[oid] {
+					continue
+				}
+				os := s.sessions[oid]
+				if os == nil || os.Running || os.T.TurnActive {
+					continue
+				}
+				delete(s.sessions, oid)
+				s.dropApprovalIdxLocked(oid)
+				evicted = true
+				break
+			}
+			if !evicted {
+				break // everything live: keep the over-cap rows
+			}
+			// Rebuild the order without the evicted id.
+			kept := s.order[:0]
+			for _, oid := range s.order {
+				if _, ok := s.sessions[oid]; ok {
+					kept = append(kept, oid)
+				}
+			}
+			s.order = kept
+			s.pushDirty() // a row vanished: the snapshot cache and the roster must move
+		}
 	}
 	return st
 }
@@ -371,20 +436,38 @@ func (s *Store) Active() string {
 
 // SetActive switches the UI focus session.
 func (s *Store) SetActive(id string) {
-	s.mu.Lock()
-	changed := false
-	if old := s.active; old != id {
-		if os := s.sessions[old]; os != nil {
-			os.fresh = false
+	changed := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		changed := false
+		if old := s.active; old != id {
+			if os := s.sessions[old]; os != nil {
+				os.fresh = false
+				// Evict the departed session's fold: only the active
+				// session's items are rendered, and switching back reloads
+				// the tail (selectSession's cmdLoadTail). Keeping every
+				// visited fold made memory grow with sessions visited.
+				// Skip a running/streaming fold — its in-flight turn must
+				// not lose its assembly; it evicts when the turn settles.
+				if !os.Running && !os.T.TurnActive && os.T.Streaming() == nil && len(os.T.Items) > 0 {
+					os.T.Items = nil
+					os.T.curItem = nil
+					os.T.curItemIdx = -1
+					os.T.curBlocks = map[int]*ABlock{}
+					os.T.curOrder = nil
+					os.T.openTools = map[string]*ToolBlock{}
+					os.HasMore = true
+				}
+			}
+			if st := s.sessions[id]; st != nil {
+				st.fresh = false
+			}
+			s.active = id
+			changed = true
+			s.pushDirty()
 		}
-		if st := s.sessions[id]; st != nil {
-			st.fresh = false
-		}
-		s.active = id
-		changed = true
-		s.pushDirty()
-	}
-	s.mu.Unlock()
+		return changed
+	}()
 	if changed {
 		if p := s.activeChanged.Load(); p != nil {
 			(*p)(id)
@@ -413,9 +496,9 @@ func (s *Store) SetActiveChanged(f ActiveChangedFn) {
 // session.list refreshes the legacy build relied on).
 func (s *Store) TouchActivity(id string, updatedAt int64) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	if updatedAt <= st.S.UpdatedAt {
-		s.mu.Unlock()
 		return
 	}
 	st.S.UpdatedAt = updatedAt
@@ -428,14 +511,24 @@ func (s *Store) TouchActivity(id string, updatedAt int64) {
 		s.order = s.resortOrder()
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // SetSessions rebaselines the roster from session.list.
 // Titles/summaries refresh; per-session live state survives.
 func (s *Store) SetSessions(items []protocol.SessionSummary) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.rosterListed = true
+	// The roster is the host's own (bounded) list: record its ids as
+	// listed BEFORE registering the rows, so the cap eviction inside the
+	// loop below cannot drop a row this rebuild has already placed in
+	// newOrder (a dropped id left its fresh order entry dangling on a
+	// deleted row — and resortOrder faults on one).
+	alive := make(map[string]bool, len(items))
+	for _, it := range items {
+		alive[it.SessionId] = true
+	}
+	s.listed = alive
 	newOrder := make([]string, 0, len(items))
 	for _, it := range items {
 		st := s.Sess(it.SessionId)
@@ -464,13 +557,10 @@ func (s *Store) SetSessions(items []protocol.SessionSummary) {
 		newOrder = append(newOrder, it.SessionId)
 	}
 	// Drop rows the host no longer lists (they were removed).
-	alive := map[string]bool{}
-	for _, id := range newOrder {
-		alive[id] = true
-	}
 	for id := range s.sessions {
 		if !alive[id] {
 			delete(s.sessions, id)
+			s.dropApprovalIdxLocked(id)
 		}
 	}
 	s.order = newOrder
@@ -480,7 +570,6 @@ func (s *Store) SetSessions(items []protocol.SessionSummary) {
 		}
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 func mergeSummary(dst, src *protocol.SessionSummary) {
@@ -490,10 +579,12 @@ func mergeSummary(dst, src *protocol.SessionSummary) {
 	dst.UpdatedAt = src.UpdatedAt
 	dst.Running = src.Running
 	dst.Blank = src.Blank
-	dst.ParentSessionId = src.ParentSessionId
-	dst.Origin = src.Origin
-	dst.Cwd = src.Cwd
-	dst.AgentPreset = src.AgentPreset
+	// G1: every host-authored display string passes the terminal strip at
+	// ingress — identity fields (parent, origin, cwd, preset) included.
+	dst.ParentSessionId = textutil.StripTerminal(src.ParentSessionId)
+	dst.Origin = textutil.StripTerminal(src.Origin)
+	dst.Cwd = textutil.StripTerminal(src.Cwd)
+	dst.AgentPreset = textutil.StripTerminal(src.AgentPreset)
 	dst.Projections = src.Projections
 }
 
@@ -517,7 +608,7 @@ func applyProjectionValues(st *Sess, seq int64, values map[string]json.RawMessag
 			// feeds the /mode picker current mark and /new inheritance.
 			var p string
 			if json.Unmarshal(v, &p) == nil {
-				st.S.AgentPreset = p
+				st.S.AgentPreset = textutil.StripTerminal(p)
 			}
 		}
 	}
@@ -589,6 +680,28 @@ func (s *Store) CtxModel(id string) string {
 // cache when models is nil. The top bar's model readout resolves through it,
 // so the fetch runs off the event loop and lands here.
 func (s *Store) SetModels(id string, models *protocol.SessionModels) {
+	if models != nil {
+		models.Current.Provider = textutil.StripTerminal(models.Current.Provider)
+		models.Current.Model = textutil.StripTerminal(models.Current.Model)
+		models.Current.ReasoningEffort = textutil.StripTerminal(models.Current.ReasoningEffort)
+		for gi := range models.Groups {
+			g := &models.Groups[gi]
+			g.Id = textutil.StripTerminal(g.Id)
+			g.Name = textutil.StripTerminal(g.Name)
+			for mi := range g.Models {
+				m := &g.Models[mi]
+				m.Id = textutil.StripTerminal(m.Id)
+				m.Name = textutil.StripTerminal(m.Name)
+				m.Description = textutil.StripTerminal(m.Description)
+			}
+		}
+		for fi := range models.Failures {
+			f := &models.Failures[fi]
+			f.Id = textutil.StripTerminal(f.Id)
+			f.Name = textutil.StripTerminal(f.Name)
+			f.Message = textutil.StripTerminal(f.Message)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Sess(id).Models = models
@@ -622,6 +735,7 @@ func (s *Store) SummaryFor(id string) *protocol.SessionSummary {
 // a blank board).
 func (s *Store) LoadTail(id string, resp *protocol.HistoryResponse) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	n := len(resp.Events)
 	last := int64(0)
@@ -681,12 +795,12 @@ func (s *Store) LoadTail(id string, resp *protocol.HistoryResponse) {
 		applyProjectionValues(st, cut, resp.Projections.Values)
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // LoadOlder prepends an older history page.
 func (s *Store) LoadOlder(id string, resp *protocol.HistoryResponse) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	old := make([]*protocol.SessionEvent, len(resp.Events))
 	for i, entry := range resp.Events {
@@ -695,7 +809,6 @@ func (s *Store) LoadOlder(id string, resp *protocol.HistoryResponse) {
 	st.T.Prepend(old)
 	st.HasMore = resp.HasMore
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // Event applies one live session event. It returns whether it changed
@@ -703,29 +816,101 @@ func (s *Store) LoadOlder(id string, resp *protocol.HistoryResponse) {
 // fold already decoded the payload; the usage recorder must not decode
 // it again).
 func (s *Store) Event(id string, ev *protocol.SessionEvent) (changed bool, usage *protocol.TokenUsage, gapSeq int64) {
+	// Decode the side-state payloads before locking: Apply still decodes
+	// its own payload, but the switch below then mutates under the lock
+	// only, so readers wait on the fold, not on a second decode.
+	var turnEnd *protocol.TurnEndEventData
+	var todos *protocol.TodoWriteEventData
+	var title *protocol.TitleEventData
+	var goal *protocol.GoalChangeData
+	var reqCtx *protocol.RequestContextData
+	var modelSel *protocol.ModelSelection
+	var planMode *map[string]any
+	var preset *string
+	switch ev.Type {
+	case "turn/end":
+		var d protocol.TurnEndEventData
+		if json.Unmarshal(ev.Data, &d) == nil {
+			turnEnd = &d
+		}
+	case "todo/write":
+		var d protocol.TodoWriteEventData
+		if json.Unmarshal(ev.Data, &d) == nil {
+			todos = &d
+		}
+	case "session/title":
+		var d protocol.TitleEventData
+		if json.Unmarshal(ev.Data, &d) == nil {
+			title = &d
+		}
+	case "goal/change":
+		var d protocol.GoalChangeData
+		if json.Unmarshal(ev.Data, &d) == nil {
+			goal = &d
+		}
+	case "request/context":
+		var d protocol.RequestContextData
+		if json.Unmarshal(ev.Data, &d) == nil {
+			reqCtx = &d
+		}
+	case "model/selection":
+		var sel protocol.ModelSelection
+		if json.Unmarshal(ev.Data, &sel) == nil {
+			modelSel = &sel
+		}
+	case "plan/mode":
+		var m map[string]any
+		if json.Unmarshal(ev.Data, &m) == nil {
+			planMode = &m
+		}
+	case "agent-preset/selected":
+		var d struct {
+			AgentPreset string `json:"agentPreset"`
+		}
+		if json.Unmarshal(ev.Data, &d) == nil && d.AgentPreset != "" {
+			preset = &d.AgentPreset
+		}
+	}
 	s.mu.Lock()
+	// defer: a panic in Apply must not strand the lock (the pump's
+	// protect recovers the panic, but a lost Unlock freezes every
+	// reader forever).
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	if ev.Seq > 0 {
-		s.sampleHostSkewLocked(ev.Time)
+		// Sample at most once a second of host time: a chunk burst used
+		// to fill the window in the first milliseconds, and every event
+		// then paid the min-scan on the lock.
+		if ev.Time-s.lastSkewHost >= 1000 {
+			s.lastSkewHost = ev.Time
+			s.sampleHostSkewLocked(ev.Time)
+		}
 	}
 	before := len(st.T.Items)
-	changed, usage = st.T.Apply(ev)
+	changed, usage = st.T.apply(ev, &applyDecoded{turnEnd: turnEnd, todos: todos})
 	gapSeq = st.T.TakeGapLocked()
 	if n := len(st.T.Items); n > transcriptItemCap {
 		// A session that streams for days without a re-baseline must not
 		// grow the fold (and its re-wrap passes) without bound: the oldest
 		// fifth is dropped and the session keeps its older history on the
 		// host (HasMore stays true — scrollback there re-reads by page).
-		st.T.Items = append(st.T.Items[:0:0], st.T.Items[n/5:]...)
+		st.T.TrimOlder(n / 5)
 		st.HasMore = true
 	}
+	// sideChanged marks a switch branch that wrote session state: the
+	// snapshot cache keys on rev, so a mutation the fold did not also
+	// make must bump it (a rename whose title event folds no item would
+	// else keep serving the cached pre-rename snapshot).
+	sideChanged := false
 	switch ev.Type {
 	case "turn/start":
 		st.Running = true
 		setSummary(st, func(s *protocol.SessionSummary) { s.Running = true })
+		sideChanged = true
 	case "turn/end":
-		var d protocol.TurnEndEventData
-		if json.Unmarshal(ev.Data, &d) == nil {
+		if turnEnd != nil {
+			d := *turnEnd
+			sideChanged = true
 			// Some deployments never re-emit an authoritative running
 			// state; settle locally unless the queue still holds
 			// pending work (a later turn/start re-arms the flags).
@@ -733,7 +918,7 @@ func (s *Store) Event(id string, ev *protocol.SessionEvent) (changed bool, usage
 				st.Running = false
 				setSummary(st, func(s *protocol.SessionSummary) { s.Running = false })
 			}
-			info := &TurnEndInfo{Kind: d.Reason.Kind, Reason: textutil.StripTerminal(d.Reason.ReasonText()), At: time.Now()}
+			info := &TurnEndInfo{Kind: textutil.StripTerminal(d.Reason.Kind), Reason: textutil.StripTerminal(d.Reason.ReasonText()), At: time.Now()}
 			if ms := st.T.TurnStartAt; ms > 0 && info.Ms == 0 && ev.Time > ms {
 				info.Ms = ev.Time - ms
 			}
@@ -757,21 +942,23 @@ func (s *Store) Event(id string, ev *protocol.SessionEvent) (changed bool, usage
 			}
 		}
 	case "todo/write":
-		var d protocol.TodoWriteEventData
-		if json.Unmarshal(ev.Data, &d) == nil {
+		if todos != nil {
+			d := *todos
+			sideChanged = true
 			for i := range d.Todos {
 				d.Todos[i].Content = textutil.StripTerminal(d.Todos[i].Content)
 			}
 			st.Todos = d.Todos
 		}
 	case "session/title":
-		var d protocol.TitleEventData
-		if json.Unmarshal(ev.Data, &d) == nil && d.Title != "" {
-			st.title = textutil.StripTerminal(d.Title)
+		if title != nil && title.Title != "" {
+			st.title = textutil.StripTerminal(title.Title)
+			sideChanged = true
 		}
 	case "goal/change":
-		var d protocol.GoalChangeData
-		if json.Unmarshal(ev.Data, &d) == nil {
+		if goal != nil {
+			d := *goal
+			sideChanged = true
 			if d.Goal != nil {
 				d.Goal.Objective = textutil.StripTerminal(d.Goal.Objective)
 				st.Goal = &protocol.GoalProjected{Goal: d.Goal, RoundsStarted: d.RoundsStarted}
@@ -780,38 +967,35 @@ func (s *Store) Event(id string, ev *protocol.SessionEvent) (changed bool, usage
 			}
 		}
 	case "request/context":
-		var d protocol.RequestContextData
-		if json.Unmarshal(ev.Data, &d) == nil {
-			applyRequestContext(s, st, &d)
+		if reqCtx != nil {
+			applyRequestContext(s, st, reqCtx)
+			sideChanged = true
 		}
 	case "model/selection":
 		// The host records the committed switch as a durable event (its
 		// catalog "current" is the host-global default, not this session's
 		// pick), so every client converges on the model it runs.
-		var sel protocol.ModelSelection
-		if json.Unmarshal(ev.Data, &sel) == nil {
-			applyModelSelectionState(st, &sel)
+		if modelSel != nil {
+			applyModelSelectionState(st, modelSel)
+			sideChanged = true
 		}
 	case "plan/mode":
-		var m map[string]any
-		if json.Unmarshal(ev.Data, &m) == nil {
-			st.PlanMode = planModeOn(m)
+		if planMode != nil {
+			st.PlanMode = planModeOn(*planMode)
+			sideChanged = true
 		}
 	case "agent-preset/selected":
 		// The host re-emits the committed switch (blank-session mode
 		// change) as a session event so every client converges on the
 		// mode the session actually runs.
-		var d struct {
-			AgentPreset string `json:"agentPreset"`
-		}
-		if json.Unmarshal(ev.Data, &d) == nil && d.AgentPreset != "" {
-			st.S.AgentPreset = d.AgentPreset
+		if preset != nil {
+			st.S.AgentPreset = textutil.StripTerminal(*preset)
+			sideChanged = true
 		}
 	}
-	if changed {
+	if changed || sideChanged {
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 	return changed || before != len(st.T.Items), usage, gapSeq
 }
 
@@ -819,49 +1003,65 @@ func (s *Store) Event(id string, ev *protocol.SessionEvent) (changed bool, usage
 // from the tail page, so only never-reconnecting streams reach it.
 const transcriptItemCap = 50_000
 
+// Chunk folds one pre-decoded streaming delta (the re-emit layer's
+// synthetic assistant/chunk frames carry the decoded chunk: no JSON on
+// the hot path, no usage, no gaps).
+func (s *Store) Chunk(id string, turn, step int, when int64, c *protocol.StreamChunk) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.Sess(id)
+	st.T.Chunk(turn, step, when, c)
+	if n := len(st.T.Items); n > transcriptItemCap {
+		st.T.TrimOlder(n / 5)
+		st.HasMore = true
+	}
+	s.pushDirty()
+}
+
 // UserMessageReconcile replaces the optimistic echo for a prompt rpcId.
 func (s *Store) UserMessageReconcile(id, rpcId string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if st := s.sessions[id]; st != nil && rpcId != "" {
 		st.T.ReconcileEcho(rpcId)
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 // PromptSent records the optimistic echo of a submitted prompt.
 func (s *Store) PromptSent(id, text, rpcId string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	st.T.AddPendingUser(text, rpcId, time.Now().UnixMilli())
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // PromptCommand settles a prompt that turned out to be a slash command (no
 // user/message event will arrive for it).
 func (s *Store) PromptCommand(id, rpcId string, res *protocol.PromptResponse) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	st.T.ReconcileEcho(rpcId)
 	if res != nil && res.Command != nil && res.Command.Text != "" {
 		st.T.Items = append(st.T.Items, st.T.stamp(&Item{
 			Kind: KindNote, Time: time.Now().UnixMilli(),
-			Note: "command: " + res.Command.Text,
+			Note: "command: " + textutil.StripTerminal(res.Command.Text),
 		}))
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // MuxQueue stores an authoritative inbox snapshot.
 func (s *Store) MuxQueue(id string, items []protocol.QueuedInboxItem) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	for i := range items {
 		for j := range items[i].Message.Content {
-			items[i].Message.Content[j].Text = textutil.StripANSI(items[i].Message.Content[j].Text)
-			items[i].Message.Content[j].Name = textutil.StripANSI(items[i].Message.Content[j].Name)
+			items[i].Message.Content[j].Text = textutil.StripTerminal(items[i].Message.Content[j].Text)
+			items[i].Message.Content[j].Name = textutil.StripTerminal(items[i].Message.Content[j].Name)
 		}
 	}
 	st.Queue = items
@@ -869,12 +1069,12 @@ func (s *Store) MuxQueue(id string, items []protocol.QueuedInboxItem) {
 		st.Running = true // pending work implies an active queue
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // MuxJobs stores an authoritative job snapshot.
 func (s *Store) MuxJobs(id string, jobs []protocol.JobView) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	for i := range jobs {
 		jobs[i].Label = textutil.StripTerminal(jobs[i].Label)
@@ -882,7 +1082,6 @@ func (s *Store) MuxJobs(id string, jobs []protocol.JobView) {
 	}
 	st.Jobs = jobs
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // ProjValue returns one stored projection value (nil when the session
@@ -903,10 +1102,10 @@ func (s *Store) ProjValue(id, key string) json.RawMessage {
 // MuxProjection stores one projection value under higher-seq-wins.
 func (s *Store) MuxProjection(id, key string, seq int64, value json.RawMessage) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	pv, ok := st.proj[key]
 	if ok && pv.Seq > seq {
-		s.mu.Unlock()
 		return
 	}
 	st.proj[key] = projVal{Seq: seq, V: value}
@@ -923,7 +1122,6 @@ func (s *Store) MuxProjection(id, key string, seq int64, value json.RawMessage) 
 		st.CtxPressure = decodeContextPressure(value)
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // TakeGapLocked reports and clears a pending stream gap: the seq the
@@ -938,20 +1136,31 @@ func (t *Transcript) TakeGapLocked() int64 {
 }
 
 // MergeTail folds a re-fetched history page into a live fold to repair a
-// stream gap without a full re-baseline: page events behind the
-// watermark merge in (Prepend skips known seqs), page events past it
-// apply in order. It returns a fresh gap seq when the page itself skips,
-// i.e. the merge could not close the hole.
+// stream gap without a full re-baseline: page events behind the watermark
+// that produced no item here merge in (Prepend), page events past it apply
+// in order. Events whose seq already backs a published item are dropped:
+// the overlap between the tail page and the live-applied range is
+// expected, and re-folding applied events duplicated rows and double
+// counted the totals. It returns a fresh gap seq when the page itself
+// skips, i.e. the merge could not close the hole.
 func (s *Store) MergeTail(id string, resp *protocol.HistoryResponse) (gapSeq int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.Sess(id)
 	max := st.T.MaxSeq()
+	known := make(map[int64]struct{}, len(st.T.Items))
+	for _, it := range st.T.Items {
+		if it != nil && it.Seq > 0 {
+			known[it.Seq] = struct{}{}
+		}
+	}
 	var older []*protocol.SessionEvent
 	for i := range resp.Events {
 		ev := &resp.Events[i].Event
 		if ev.Seq <= max {
-			older = append(older, ev)
+			if _, dup := known[ev.Seq]; !dup || ev.Seq <= 0 {
+				older = append(older, ev)
+			}
 		}
 	}
 	if len(older) > 0 {
@@ -973,16 +1182,17 @@ func (s *Store) MergeTail(id string, resp *protocol.HistoryResponse) (gapSeq int
 // Subscribed records the per-session stream baseline (lastSeq watermark).
 func (s *Store) Subscribed(id string, lastSeq int64) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	if lastSeq > st.T.MaxSeq() {
 		st.T.noteSeq(lastSeq, 0)
 	}
-	s.mu.Unlock()
 }
 
 // HostFrame applies one host-stream frame.
 func (s *Store) HostFrame(f *protocol.HostFrame) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	switch f.Type {
 	case protocol.FHostSessionAdded:
 		st := s.Sess(f.SessionId)
@@ -999,6 +1209,8 @@ func (s *Store) HostFrame(f *protocol.HostFrame) {
 		s.pushDirty()
 	case protocol.FHostSessionRemoved:
 		delete(s.sessions, f.SessionId)
+		delete(s.listed, f.SessionId)
+		s.dropApprovalIdxLocked(f.SessionId)
 		delete(s.wsBind, f.SessionId)
 		if i := s.indexOfOrder(f.SessionId); i >= 0 {
 			s.order = append(s.order[:i], s.order[i+1:]...)
@@ -1047,7 +1259,6 @@ func (s *Store) HostFrame(f *protocol.HostFrame) {
 			s.pushDirty()
 		}
 	}
-	s.mu.Unlock()
 }
 
 // ---- workspace registry -------------------------------------------------------
@@ -1056,6 +1267,7 @@ func (s *Store) HostFrame(f *protocol.HostFrame) {
 // durable display order plus the registry-global archive set.
 func (s *Store) SetWorkspaces(items []protocol.WorkspaceView, archived []string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.workspaces = map[string]*protocol.WorkspaceView{}
 	s.wsOrder = nil
 	for i := range items {
@@ -1064,6 +1276,7 @@ func (s *Store) SetWorkspaces(items []protocol.WorkspaceView, archived []string)
 			continue
 		}
 		w.Title = textutil.StripTerminal(w.Title)
+		w.Path = textutil.StripTerminal(w.Path)
 		s.workspaces[w.WorkspaceId] = &w
 		s.wsOrder = append(s.wsOrder, w.WorkspaceId)
 	}
@@ -1078,44 +1291,43 @@ func (s *Store) SetWorkspaces(items []protocol.WorkspaceView, archived []string)
 		}
 	}
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // WorkspaceUpsert installs or updates one host view (host/workspace-changed
 // pushes the full row; the client upserts).
 func (s *Store) WorkspaceUpsert(v *protocol.WorkspaceView) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.workspaceUpsertLocked(v)
 	s.pushDirty()
-	s.mu.Unlock()
 }
 
 // WorkspaceRemove drops one registry row (host/workspace-removed).
 func (s *Store) WorkspaceRemove(id string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.workspaceRemoveLocked(id) {
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 // WorkspaceOrderChanged installs a complete durable display order (pushed
 // whole by host/workspace-order-changed).
 func (s *Store) WorkspaceOrderChanged(ids []string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.workspaceOrderLocked(ids) {
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 // ArchivedChanged installs the registry-global archive set (complete push).
 func (s *Store) ArchivedChanged(ids []string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.archivedSetLocked(ids) {
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 func (s *Store) workspaceUpsertLocked(v *protocol.WorkspaceView) {
@@ -1123,6 +1335,7 @@ func (s *Store) workspaceUpsertLocked(v *protocol.WorkspaceView) {
 		return
 	}
 	v.Title = textutil.StripTerminal(v.Title)
+	v.Path = textutil.StripTerminal(v.Path)
 	if _, ok := s.workspaces[v.WorkspaceId]; !ok {
 		s.wsOrder = append(s.wsOrder, v.WorkspaceId)
 	}
@@ -1273,6 +1486,13 @@ func (s *Store) CacheRoster(rows []CacheRow) bool {
 	if s.rosterListed || len(s.order) > 0 {
 		return false
 	}
+	// The persisted roster is a former SetSessions baseline: its ids
+	// count as listed (the live list replaces the set at first sync).
+	listed := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		listed[r.Id] = true
+	}
+	s.listed = listed
 	for _, r := range rows {
 		if r.Id == "" {
 			continue
@@ -1282,10 +1502,10 @@ func (s *Store) CacheRoster(rows []CacheRow) bool {
 		st.S.Running = r.Running
 		st.Running = r.Running
 		st.S.Blank = r.Blank
-		st.S.ParentSessionId = r.Parent
-		st.S.Origin = r.Origin
-		st.S.Cwd = r.Cwd
-		st.S.AgentPreset = r.Mode
+		st.S.ParentSessionId = textutil.StripTerminal(r.Parent)
+		st.S.Origin = textutil.StripTerminal(r.Origin)
+		st.S.Cwd = textutil.StripTerminal(r.Cwd)
+		st.S.AgentPreset = textutil.StripTerminal(r.Mode)
 		// The cached title sits at EVENT level (not the projection mirror):
 		// anything live — a title event or a re-baselined projection — is
 		// newer than the previous boot by definition and must win.
@@ -1313,6 +1533,7 @@ func (s *Store) CacheWorkspaces(items []protocol.WorkspaceView, archived []strin
 			continue
 		}
 		w.Title = textutil.StripTerminal(w.Title)
+		w.Path = textutil.StripTerminal(w.Path)
 		s.workspaces[w.WorkspaceId] = &w
 		s.wsOrder = append(s.wsOrder, w.WorkspaceId)
 	}
@@ -1492,56 +1713,114 @@ func samePath(a, b string) bool {
 // ApprovalRequested parks an answerable approval frame.
 func (s *Store) ApprovalRequested(id, rpcId, approvalId, toolName, callId, reason, args string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
-	st.approvals[rpcId] = &ApprovalPend{RpcId: rpcId, SessionId: id, ApprovalId: approvalId, ToolName: textutil.StripANSI(toolName), CallId: callId, Reason: textutil.StripANSI(reason), Args: args}
+	st.approvals[rpcId] = &ApprovalPend{RpcId: rpcId, SessionId: id, ApprovalId: approvalId, ToolName: textutil.StripTerminal(toolName), CallId: callId, Reason: textutil.StripTerminal(reason), Args: args}
+	if approvalId != "" {
+		s.approvalIdx[approvalId] = id
+	}
 	s.pushDirty()
-	s.mu.Unlock()
+}
+
+// dropApprovalIdxLocked forgets the index entries of one (removed) session.
+func (s *Store) dropApprovalIdxLocked(id string) {
+	for aid, sid := range s.approvalIdx {
+		if sid == id {
+			delete(s.approvalIdx, aid)
+		}
+	}
 }
 
 // ApprovalResolved clears the pending frame matched by approvalId (the
 // resolved frame carries the stable approval id, not the answerable rpcId).
 func (s *Store) ApprovalResolved(approvalId, outcome string) {
 	s.mu.Lock()
-	for _, st := range s.sessions {
-		for rpcId, a := range st.approvals {
-			if a.ApprovalId == approvalId {
-				delete(st.approvals, rpcId)
-				s.pushNotice(Notice{Level: "info", Text: "tool " + a.ToolName + ": " + outcome, Sess: st.S.SessionId})
-				s.pushDirty()
+	defer s.mu.Unlock()
+	sid := s.approvalIdx[approvalId]
+	if sid != "" {
+		if st := s.sessions[sid]; st != nil {
+			for rpcId, a := range st.approvals {
+				if a.ApprovalId == approvalId {
+					delete(st.approvals, rpcId)
+					s.pushNotice(Notice{Level: "info", Text: "tool " + a.ToolName + ": " + outcome, Sess: st.S.SessionId})
+					s.pushDirty()
+				}
+			}
+		}
+		delete(s.approvalIdx, approvalId)
+	} else {
+		// No index entry (an event predating it, or a lost asked side):
+		// the full scan still settles it.
+		for _, st := range s.sessions {
+			for rpcId, a := range st.approvals {
+				if a.ApprovalId == approvalId {
+					delete(st.approvals, rpcId)
+					s.pushNotice(Notice{Level: "info", Text: "tool " + a.ToolName + ": " + outcome, Sess: st.S.SessionId})
+					s.pushDirty()
+				}
 			}
 		}
 	}
-	s.mu.Unlock()
 }
 
-// QuestionRequested parks an answerable question batch.
+// QuestionRequested parks an answerable question batch. One batch per
+// session at a time (the host blocks its turn on the ask): a fresh park
+// retires the previous one, so a re-ask after a reconnect cannot leave
+// the dead epoch's batch shadowing the live one.
 func (s *Store) QuestionRequested(id, rpcId string, qs []protocol.QuestionItem) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.Sess(id)
 	for i := range qs {
-		qs[i].Question = textutil.StripANSI(qs[i].Question)
-		qs[i].Detail = textutil.StripANSI(qs[i].Detail)
-		qs[i].Header = textutil.StripANSI(qs[i].Header)
+		qs[i].Question = textutil.StripTerminal(qs[i].Question)
+		qs[i].Detail = textutil.StripTerminal(qs[i].Detail)
+		qs[i].Header = textutil.StripTerminal(qs[i].Header)
 		for j := range qs[i].Options {
-			qs[i].Options[j].Label = textutil.StripANSI(qs[i].Options[j].Label)
-			qs[i].Options[j].Description = textutil.StripANSI(qs[i].Options[j].Description)
+			qs[i].Options[j].Label = textutil.StripTerminal(qs[i].Options[j].Label)
+			qs[i].Options[j].Description = textutil.StripTerminal(qs[i].Options[j].Description)
+		}
+		if qs[i].Intent != nil {
+			qs[i].Intent.Kind = textutil.StripTerminal(qs[i].Intent.Kind)
+			qs[i].Intent.Approve = textutil.StripTerminal(qs[i].Intent.Approve)
+		}
+	}
+	for old, qp := range st.questions {
+		if old != rpcId && qp.SessionId == id {
+			delete(st.questions, old)
 		}
 	}
 	st.questions[rpcId] = &QuestionPend{RpcId: rpcId, SessionId: id, Questions: qs}
 	s.pushDirty()
-	s.mu.Unlock()
+}
+
+// QuestionsCleared drops a session's parked questions and approvals when
+// its turn is cancelled: the new dialect publishes no question/resolved
+// frame, so without this a parked ask stays answerable forever after the
+// host has abandoned it (the strip keeps claiming "question waiting" and
+// the phantom popup hides the real approval gate).
+func (s *Store) QuestionsCleared(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.sessions[id]
+	if !ok || (len(st.questions) == 0 && len(st.approvals) == 0) {
+		return
+	}
+	st.questions = map[string]*QuestionPend{}
+	st.approvals = map[string]*ApprovalPend{}
+	s.dropApprovalIdxLocked(id)
+	s.pushDirty()
 }
 
 // QuestionResolved clears the pending batch.
 func (s *Store) QuestionResolved(rpcId, outcome string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	st := s.findQuestion(rpcId)
 	if st != nil {
 		delete(st.questions, rpcId)
 		s.pushNotice(Notice{Level: "info", Text: "question " + outcome, Sess: st.S.SessionId})
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 func (s *Store) findQuestion(rpcId string) *Sess {
@@ -1566,7 +1845,11 @@ func (s *Store) indexOfOrder(id string) int {
 // stamps). Callers hold s.mu.
 func (s *Store) resortOrder() []string {
 	sort.SliceStable(s.order, func(i, j int) bool {
-		return s.sessions[s.order[i]].S.UpdatedAt > s.sessions[s.order[j]].S.UpdatedAt
+		a, b := s.sessions[s.order[i]], s.sessions[s.order[j]]
+		if a == nil || b == nil {
+			return a != nil // a dangling id sorts last, never faults
+		}
+		return a.S.UpdatedAt > b.S.UpdatedAt
 	})
 	return s.order
 }
@@ -1607,10 +1890,16 @@ type Snapshot struct {
 	Title         string
 }
 
-// Get returns a point-in-time snapshot of one session.
+// Get returns a point-in-time snapshot of one session. Repeated calls
+// for the same session without an intervening state change return the
+// cached snapshot (readers must not mutate it). Lock (not RLock): the
+// cache write below is shared state.
 func (s *Store) Get(id string) *Snapshot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.snapCache != nil && s.snapCacheID == id && s.snapCacheRev == s.rev && s.snapCacheSkew == s.hostSkewMs {
+		return s.snapCache
+	}
 	st := s.sessions[id]
 	if st == nil {
 		return nil
@@ -1642,6 +1931,7 @@ func (s *Store) Get(id string) *Snapshot {
 	for _, q := range st.questions {
 		snap.Questions = append(snap.Questions, q)
 	}
+	s.snapCacheID, s.snapCacheRev, s.snapCacheSkew, s.snapCache = id, s.rev, s.hostSkewMs, snap
 	return snap
 }
 
@@ -1891,29 +2181,29 @@ func (s *Store) ApplyModelSelection(id string, sel *protocol.ModelSelection) {
 // EnsureRow registers a session row if absent (no summary refresh).
 func (s *Store) EnsureRow(id string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.Sess(id)
-	s.mu.Unlock()
 }
 
 // SetTitle updates the last known title (from session.rename).
 func (s *Store) SetTitle(id, title string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if st := s.sessions[id]; st != nil {
 		st.title = textutil.StripTerminal(title)
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 // SetAgentPreset records the preset a session runs (after a successful
 // agentPreset.select or a create response that names one).
 func (s *Store) SetAgentPreset(id, preset string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if st := s.sessions[id]; st != nil {
 		setSummary(st, func(s *protocol.SessionSummary) { s.AgentPreset = preset })
 		s.pushDirty()
 	}
-	s.mu.Unlock()
 }
 
 // QueueFor returns the pending inbox items of one session.
@@ -1988,6 +2278,22 @@ func decodeContextPressure(v json.RawMessage) *ContextPressure {
 	if err := json.Unmarshal(v, &p); err != nil || p.ContextWindow <= 0 {
 		return nil
 	}
+	// Host-chosen ints feed the bar ratio (used*100): floor negatives and
+	// cap absurd magnitudes so no arithmetic can overflow into a panic.
+	const cap = 1 << 30
+	if p.ProjectedTokens < 0 {
+		p.ProjectedTokens = 0
+	} else if p.ProjectedTokens > cap {
+		p.ProjectedTokens = cap
+	}
+	if p.PressureTokens < 0 {
+		p.PressureTokens = 0
+	} else if p.PressureTokens > cap {
+		p.PressureTokens = cap
+	}
+	if p.ContextWindow > cap {
+		p.ContextWindow = cap
+	}
 	return &p
 }
 
@@ -1999,7 +2305,7 @@ func decodeGoal(v json.RawMessage) *protocol.GoalProjected {
 	if err := json.Unmarshal(v, &g); err != nil || g.Goal == nil {
 		return nil
 	}
-	g.Goal.Objective = textutil.StripANSI(g.Goal.Objective)
+	g.Goal.Objective = textutil.StripTerminal(g.Goal.Objective)
 	return &g
 }
 
@@ -2014,6 +2320,12 @@ func decodePermission(v json.RawMessage) *protocol.PermissionProjection {
 	}
 	if len(pp.Options) == 0 && pp.CurrentValue == "" {
 		return nil
+	}
+	pp.CurrentValue = textutil.StripTerminal(pp.CurrentValue)
+	for i := range pp.Options {
+		pp.Options[i].Value = textutil.StripTerminal(pp.Options[i].Value)
+		pp.Options[i].Name = textutil.StripTerminal(pp.Options[i].Name)
+		pp.Options[i].Description = textutil.StripTerminal(pp.Options[i].Description)
 	}
 	return &pp
 }
@@ -2032,9 +2344,9 @@ func (s *Store) PermissionCatalog() ([]protocol.PermissionOption, bool) {
 // host reconnect may have joined a different deployment).
 func (s *Store) SetPermissionCatalog(opts []protocol.PermissionOption, tried bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.permCatalog = opts
 	s.permTried = tried
-	s.mu.Unlock()
 }
 
 // StandardPresets is the canonical DSH sandbox-mode cycle order (dsh-base

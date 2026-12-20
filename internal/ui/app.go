@@ -61,6 +61,9 @@ type Model struct {
 
 	trans  *transCache
 	follow bool
+	// streamGen is the Gen of the in-flight streaming item (0: none); its
+	// text blocks render prefix-incrementally (see streamBlock).
+	streamGen int
 	// followBase: transcript line count when follow disarmed; the "N new"
 	// pill counts lines landed since (transFor pins the owning session).
 	followBase int
@@ -135,7 +138,7 @@ type Model struct {
 	// themeProbing/osc* fields state an in-flight re-query, whose OSC
 	// 10/11 answer rides back over the key reader (ingestThemeReply).
 	// All touched on the model goroutine only.
-	themeProbe   int
+	themeProbeAt time.Time // last live theme re-query (time-based, tick-rate independent)
 	themeProbing bool
 	oscBG        termenv.Color
 	oscFG        termenv.Color
@@ -143,6 +146,15 @@ type Model struct {
 	oscTail      bool   // the answer's terminator event (ST backslash / BEL) is still due
 	oscTailEsc   bool   // the ST terminator's ESC crossed a read (the reader emits it as a plain Escape; its backslash is still due)
 	oscDeadline  time.Time
+
+	// Render caches for the stable chrome rows: topBar/statusBar/sideView
+	// recompose styled strings and walk the store on every frame, but
+	// their inputs (store rev, second, flags) change far less often than
+	// the tick. Guarded by the key fields below; a hit skips the whole
+	// composition. Model-goroutine only.
+	topCache    barCache
+	statusCache barCache
+	sideCache   sideCacheEntry
 
 	mods []modal
 	// statusFetching/statusLastRefresh pace the /status popup's live
@@ -226,6 +238,46 @@ type toast struct {
 	level string
 	text  string
 	until time.Time
+}
+
+// barCache memoizes one chrome row (top/status bar) by its inputs.
+// hit reports whether the cached row still stands for the given key.
+type barCache struct {
+	w        int
+	rev      uint64
+	sec      int64
+	active   string
+	loc      *i18n.Locale
+	styleGen uint64
+	extra    string // caller-owned inputs not covered above (flags, staged pick)
+	val      string
+	hit      bool
+}
+
+func (c *barCache) lookup(w int, rev uint64, sec int64, active string, loc *i18n.Locale, styleGen uint64, extra string) (string, bool) {
+	if c.hit && c.w == w && c.rev == rev && c.sec == sec && c.active == active &&
+		c.loc == loc && c.styleGen == styleGen && c.extra == extra {
+		return c.val, true
+	}
+	return "", false
+}
+
+func (c *barCache) store(w int, rev uint64, sec int64, active string, loc *i18n.Locale, styleGen uint64, extra, val string) {
+	*c = barCache{w: w, rev: rev, sec: sec, active: active, loc: loc, styleGen: styleGen, extra: extra, val: val, hit: true}
+}
+
+// sideCacheEntry memoizes sideView by its inputs (store rev, search
+// query, cursor, active session, locale, theme generation).
+type sideCacheEntry struct {
+	w, h   int
+	rev    uint64
+	query  string
+	cursor string
+	active string
+	loc    *i18n.Locale
+	style  uint64
+	val    string
+	hit    bool
 }
 
 // NewModel builds the TUI model.
@@ -452,6 +504,11 @@ func (m *Model) Init() tea.Cmd {
 // second — a faster clock only burns CPU re-rendering an unchanged frame.
 const tickInterval = 100 * time.Millisecond
 
+// idleTickInterval paces the render clock when nothing is streaming: the
+// clock is second-granular and toasts expire on the second, so a 250ms
+// frame loses nothing visible but cuts idle CPU ~2.5x.
+const idleTickInterval = 250 * time.Millisecond
+
 // hostDownGrace is the dark stretch that earns the "start the server"
 // hint: an up host answers its first status frame within moments, so
 // two seconds of silence is evidence, not mere boot latency.
@@ -466,7 +523,7 @@ const hostDownToastLife = 10 * time.Second
 // user-driven event, so a few seconds of lag is ample. The probe is a bare
 // OSC 10/11 write (the answer rides the key reader), so it costs nothing
 // on screen — the cadence just keeps the query traffic off the tty.
-const themeProbeEvery = 60 // ticks (≈6 s at tickInterval)
+const themeProbeEvery = 6 * time.Second
 
 // oscProbeTimeout is how long an unanswered probe stays open: a real
 // answer lands in milliseconds, so past this the terminal has nothing to
@@ -476,9 +533,13 @@ const oscProbeTimeout = 1500 * time.Millisecond
 func (m *Model) tick() tea.Cmd {
 	// The boot animation runs on a finer clock: the wordmark sweep, the
 	// tagline dissolve and the rail draw would stutter on the 100ms frame.
+	// A running turn needs the 100ms frame (sweep, verb, streaming
+	// throttle); idle stretches out to idleTickInterval.
 	interval := tickInterval
 	if m.splashActive() {
 		interval = tickInterval / 2
+	} else if !m.running() {
+		interval = idleTickInterval
 	}
 	return func() tea.Msg {
 		time.Sleep(interval)
@@ -730,8 +791,8 @@ func (m *Model) resetTrans() {
 	m.transDirty = true
 }
 
-// Update is the tea model update.
-func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+// update is the tea model update body (Update fences it, fence.go).
+func (m *Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.msgDbg != nil && m.msgDbgN >= 0 {
 		line := fmt.Sprintf("%s %T %s\n", time.Now().Format("15:04.051"), msg, msg)
 		m.msgDbgN += int64(len(line))
@@ -819,13 +880,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// while the TUI is up follows through: the probe writes the OSC
 		// 10/11 query, the answer rides the key reader, ingestThemeReply
 		// applies it.
-		m.themeProbe++
-		if m.themeProbe >= themeProbeEvery {
-			m.themeProbe = 0
-			if !m.splashActive() && m.th.sysCapable() && !m.themeProbing {
-				m.beginThemeProbe()
-				cmds = append(cmds, m.sendThemeQuery())
-			}
+		if !m.splashActive() && m.th.sysCapable() && !m.themeProbing &&
+			(m.themeProbeAt.IsZero() || m.now.Sub(m.themeProbeAt) >= themeProbeEvery) {
+			m.themeProbeAt = m.now
+			m.beginThemeProbe()
+			cmds = append(cmds, m.sendThemeQuery())
 		}
 		// A probe whose answer never landed (the terminal stayed silent)
 		// closes at its deadline with whatever it has.
@@ -1643,7 +1702,10 @@ func (m *Model) addToast(n core.Notice) {
 		// anchoring to m.now then would expire the toast instantly.
 		now = time.Now()
 	}
-	m.toasts = append(m.toasts, toast{level: n.Level, text: n.Text, until: now.Add(life)})
+	// G1: the toast shelf is a terminal sink like any other — host-shaped
+	// text (catalog names, workspace paths) rides here raw (the pushNotice
+	// path strips; this one must too).
+	m.toasts = append(m.toasts, toast{level: n.Level, text: textutil.StripTerminal(n.Text), until: now.Add(life)})
 	if len(m.toasts) > 3 {
 		m.toasts = m.toasts[len(m.toasts)-3:]
 	}
@@ -2853,7 +2915,8 @@ func (m *Model) localSlash(name, rest string) (tea.Cmd, bool) {
 				t = snap.Title
 			}
 		}
-		m.openModal(&renameModal{edit: lineEdit{val: []rune(t), cur: len(t)}, loc: m.loc})
+		rs := []rune(t)
+		m.openModal(&renameModal{edit: lineEdit{val: rs, cur: len(rs)}, loc: m.loc})
 		return nil, true
 	case "model":
 		if rest == "" {
@@ -4457,9 +4520,12 @@ func (m *Model) subagentEntries(id string) []protocol.SubagentListEntry {
 		}
 		e := protocol.SubagentListEntry{Kind: "child", Id: r.Id, Activity: act, Label: r.Title}
 		if c, ok := cat[r.Id]; ok {
-			e.Mode = c.Mode
+			// The catalog rides the projection payload (stored raw): the
+			// label the @-menu inserts and the dock renders must pass
+			// the terminal strip (G1).
+			e.Mode = textutil.StripTerminal(c.Mode)
 			if c.Label != "" {
-				e.Label = c.Label
+				e.Label = textutil.StripTerminal(c.Label)
 			}
 		}
 		if e.Mode == "" {
@@ -4612,5 +4678,22 @@ func skillsCacheFresh(id string) ([]protocol.SkillEntry, bool) {
 }
 
 func skillsCachePut(id string, skills []protocol.SkillEntry, err error) {
-	skillsCache[id] = skillCacheEntry{at: time.Now(), err: err != nil, skills: skills}
+	for i := range skills {
+		skills[i].Name = textutil.StripTerminal(skills[i].Name)
+		skills[i].Description = textutil.StripTerminal(skills[i].Description)
+		skills[i].WhenToUse = textutil.StripTerminal(skills[i].WhenToUse)
+	}
+	now := time.Now()
+	skillsCache[id] = skillCacheEntry{at: now, err: err != nil, skills: skills}
+	// Expired entries never re-freshen on their own; sweep them here so
+	// the map does not grow with every session ever opened.
+	for k, e := range skillsCache {
+		ttl := skillsCacheTTL
+		if e.err {
+			ttl = skillsNegTTL
+		}
+		if now.Sub(e.at) > ttl {
+			delete(skillsCache, k)
+		}
+	}
 }

@@ -302,20 +302,18 @@ func TestThemeProbeTickSchedulesRequery(t *testing.T) {
 	m := NewModel(a)
 	m.th.Profile = termenv.TrueColor // go test's stdout is not a TTY
 
-	// Ticks below the threshold must not start a probe.
-	for i := 0; i < themeProbeEvery-1; i++ {
-		m.Update(tickMsg{t: time.Now()})
-	}
+	// A probe just taken must not re-fire inside themeProbeEvery.
+	m.themeProbeAt = time.Now()
+	m.Update(tickMsg{t: time.Now()})
 	if m.themeProbing {
-		t.Fatal("probe started before themeProbeEvery ticks")
+		t.Fatal("probe started inside themeProbeEvery")
 	}
 
+	// Past the interval the next tick arms a probe.
+	m.themeProbeAt = time.Now().Add(-themeProbeEvery)
 	_, cmd := m.Update(tickMsg{t: time.Now()})
 	if !m.themeProbing {
-		t.Fatal("probe not armed on the threshold tick")
-	}
-	if m.themeProbe != 0 {
-		t.Fatalf("probe counter not reset, got %d", m.themeProbe)
+		t.Fatal("probe not armed after themeProbeEvery elapsed")
 	}
 	batch, ok := cmd().(tea.BatchMsg)
 	if !ok {

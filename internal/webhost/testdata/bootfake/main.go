@@ -145,9 +145,9 @@ func main() {
 					_ = c.Write(r.Context(), websocket.MessageText, b)
 				}
 			}
-		case "/api/session/modelCatalog":
+		case "/api/models/catalog":
 			unary(w, r, map[string]any{"default": map[string]any{"provider": "deepseek", "model": "chat"}})
-		case "/api/session/canOpenWorkspacePath":
+		case "/api/desktopFiles/canOpen":
 			unary(w, r, true)
 		case "/api/session/list":
 			unary(w, r, protocol.SessionListResponse{Items: []protocol.SessionSummary{{SessionId: "s1", UpdatedAt: 5}}})

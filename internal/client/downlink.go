@@ -22,6 +22,16 @@ type DownlinkFrame struct {
 	Kind    string // the payload's "type" discriminator
 	Payload []byte
 	Raw     []byte
+	// Event carries the already-decoded session event (the new dialect's
+	// session/event frames built by the re-emit layer): the pump skips the
+	// second decode. Sess is its session id; Chunk/Turn/Step complete the
+	// assistant/chunk events with their pre-decoded delta, so the hot path
+	// pays no marshaling at all.
+	Event *protocol.SessionEvent
+	Sess  string
+	Chunk *protocol.StreamChunk
+	Turn  int
+	Step  int
 }
 
 // Stream is the downlink of one DSH web server. The legacy build speaks
@@ -38,9 +48,8 @@ type DownlinkFrame struct {
 type Stream struct {
 	base     string
 	wsBase   string
-	origin   string // the truthful Origin of the ws dial (scheme://authority)
-	conn     *Conn  // shared per-base state (dialect, cookie, host facts)
-	http     *http.Client
+	origin   string     // the truthful Origin of the ws dial (scheme://authority)
+	conn     *Conn      // shared per-base state (dialect, cookie, host facts)
 	mux      *muxStream // live remote.mux epoch (new dialect; nil between)
 	followMu sync.Mutex
 	follows  map[string]FollowAddr
@@ -72,7 +81,6 @@ func NewStream(base string) *Stream {
 		wsBase:  wsBase,
 		origin:  scheme + "://" + host,
 		conn:    ConnFor(b),
-		http:    &http.Client{Timeout: 5 * time.Second},
 		follows: map[string]FollowAddr{},
 		frames:  make(chan DownlinkFrame, 256),
 		status:  make(chan bool, 8),

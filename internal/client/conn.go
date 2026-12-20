@@ -90,6 +90,11 @@ type Conn struct {
 	// slow arrival order both resolve.
 	appMu sync.Mutex
 	pends map[approvalKey]approvalPend
+
+	// Shared probe client (index probes, the cookie exchange). One per
+	// base: a per-call client rebuilt the pool and the TLS state on
+	// every probe.
+	probe *http.Client
 }
 
 type approvalKey struct {
@@ -134,11 +139,29 @@ func (c *Conn) Dialect() Dialect {
 }
 
 // GateMarker is the index 401 body the cookie-gated build answers
-// with. A legacy host that gates on the DSH_TOKEN bearer also 401s the
-// bare index but never carries it — such a host keeps the legacy wire
-// (the DSH_TOKEN env supplies its bearer), so a 401 without the marker
-// classifies as the old build.
-const GateMarker = "dsh web authentication required"
+// with. From 0.3 the same gate answers with an HTML sign-in page
+// instead: its token form is the marker (id= is locale-proof, unlike
+// the title; it sits past the page's style block, so a probe must
+// read well beyond the plain line's reach). A legacy host that gates
+// on the DSH_TOKEN bearer also 401s the bare index but never carries
+// either — such a host keeps the legacy wire (the DSH_TOKEN env
+// supplies its bearer), so a 401 without a marker classifies as the
+// old build.
+const (
+	GateMarker     = "dsh web authentication required"
+	GatePageMarker = `id="token-form"`
+)
+
+// IsGatedBody reports whether an index 401 body is the cookie gate —
+// either generation's spelling (shared with the webhost probe).
+func IsGatedBody(body []byte) bool {
+	s := string(body)
+	return strings.Contains(s, GateMarker) || strings.Contains(s, GatePageMarker)
+}
+
+// GateProbeBytes is how much of a 401 index body a probe reads: the
+// sign-in page carries its token form past the kilobyte of styles.
+const GateProbeBytes = 1 << 14
 
 // Detect pins the dialect from one unauthenticated probe: a 200 index
 // is the legacy build; a 401 index is the cookie-gated build when its
@@ -168,7 +191,7 @@ func (c *Conn) Detect(ctx context.Context, hc *http.Client) (Dialect, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, GateProbeBytes))
 
 	if resp.StatusCode == http.StatusNotFound {
 		// Boot window: the gated build listens before claiming its
@@ -180,7 +203,7 @@ func (c *Conn) Detect(ctx context.Context, hc *http.Client) (Dialect, error) {
 	c.mu.Lock()
 	if c.dial == 0 { // first detector wins
 		if resp.StatusCode == http.StatusUnauthorized {
-			if strings.Contains(string(body), GateMarker) {
+			if IsGatedBody(body) {
 				c.dial = DialectNew
 			} else {
 				c.dial = DialectOld // a bearer-gated legacy host
@@ -192,6 +215,17 @@ func (c *Conn) Detect(ctx context.Context, hc *http.Client) (Dialect, error) {
 	d := c.dial
 	c.mu.Unlock()
 	return d, nil
+}
+
+// ProbeClient returns the base's shared probe client (the index probe
+// and the cookie exchange dial with it).
+func (c *Conn) ProbeClient() *http.Client {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.probe == nil {
+		c.probe = &http.Client{Timeout: 5 * time.Second}
+	}
+	return c.probe
 }
 
 // SetToken installs the launch token ("" clears it).
@@ -383,6 +417,17 @@ func (c *Conn) SetHostFacts(clientID, home string) {
 	c.mu.Lock()
 	c.clientID = clientID
 	c.home = home
+	c.mu.Unlock()
+}
+
+// ClearClientID ends the $events answer token when its stream epoch
+// dies: respondNew pairs (clientId, eventId) of a live generation, and
+// posting with the previous epoch's clientId reports a dropped verdict
+// as delivered. Home (the ready frame's host dir) is a display fact and
+// survives until a new epoch replaces it.
+func (c *Conn) ClearClientID() {
+	c.mu.Lock()
+	c.clientID = ""
 	c.mu.Unlock()
 }
 

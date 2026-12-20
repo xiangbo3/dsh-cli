@@ -30,3 +30,27 @@ func TestReorderFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestParseByteSize(t *testing.T) {
+	for in, want := range map[string]int64{
+		"1024":   1024,
+		"1K":     1 << 10,
+		"2KiB":   2 << 10,
+		"256M":   256 << 20,
+		"1G":     1 << 30,
+		"512MiB": 512 << 20,
+		" 64MB ": 64 << 20,
+		"bad":    0,
+	} {
+		got, err := parseByteSize(in)
+		if in == "bad" {
+			if err == nil {
+				t.Fatalf("parseByteSize(%q) = %d, want error", in, got)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Fatalf("parseByteSize(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+}

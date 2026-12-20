@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"dsh-cli/internal/protocol"
@@ -43,6 +44,19 @@ const flushDelay = time.Second
 // horizon could then double-count; the horizon is far beyond any
 // tail/older page a client actually pulls). Var so tests can shrink it.
 var maxSeqsPerSession = 20000
+
+// sessionHorizon bounds the per-session tables: a session idle past it
+// drops from the document — the file is usage statistics, not the ledger
+// of every session ever seen. Var so tests can shrink it.
+var sessionHorizon = 90 * 24 * time.Hour
+
+// maxSessions caps the session count in the tables (inside the horizon):
+// the oldest by last activity drop past it, so a long-lived install
+// stays bounded even for heavy users. Atomic var so tests can shrink it
+// while the flush timer reads it.
+var maxSessions atomic.Int64
+
+func init() { maxSessions.Store(2000) }
 
 // DayTotals is one local day's token counters (the counts are disjoint,
 // mirroring protocol.TokenUsage).
@@ -76,8 +90,16 @@ func (t *Totals) addDay(d DayTotals) {
 	t.R += d.R
 }
 
-// Count is the in+out token volume.
-func (t Totals) Count() int { return t.In + t.Out }
+// Display is the /status popup's in/out pair: the cache read / write
+// volumes ride the input side (the document keeps the counters disjoint).
+func (t Totals) Display() (in, out int) { return t.In + t.CR + t.CW, t.Out }
+
+// Count is the in+out token volume with the cache folded in (the same
+// sum the popup renders, so the sorts follow the shown figures).
+func (t Totals) Count() int {
+	in, out := t.Display()
+	return in + out
+}
 
 // ProjState is one session's last-confirmed host tokenUsage baseline:
 // the cumulative total the host reported, at the log seq it covered.
@@ -190,6 +212,9 @@ func New(path string) *Recorder {
 				}
 				r.seen[sid] = set
 			}
+			r.mu.Lock()
+			r.pruneLocked(time.Now()) // a long-idle install starts bounded
+			r.mu.Unlock()
 			return r
 		}
 		_ = os.Rename(path, fmt.Sprintf("%s.bad-%d", path, time.Now().Unix()))
@@ -331,13 +356,20 @@ func (r *Recorder) RecordProjection(sid, ws string, ts, seq int64, u *protocol.T
 		d.CW = advance(d.CW, rec.CW)
 	}
 	r.f.Proj[sid] = ProjState{Seq: seq, In: u.In, Out: u.Out, CR: u.CR, CW: u.CW}
-	if d.In == 0 && d.Out == 0 && d.CR == 0 && d.CW == 0 {
-		return false
-	}
-	r.addDayLocked(sid, key, ts, day, d)
+	// Stamp the activity even when the advance is zero: a baseline
+	// confirms the session was live at ts, and the prune ages by Last.
 	if ts > r.f.Last[sid] {
 		r.f.Last[sid] = ts
 	}
+	if d.In == 0 && d.Out == 0 && d.CR == 0 && d.CW == 0 {
+		// The baseline and stamp still moved: persist them, or a
+		// process exit before the next counting flush re-derives
+		// this confirmation from scratch.
+		r.dirty = true
+		r.scheduleFlush()
+		return false
+	}
+	r.addDayLocked(sid, key, ts, day, d)
 	r.dirty = true
 	r.scheduleFlush()
 	return true
@@ -353,6 +385,80 @@ func (r *Recorder) recordedTotalLocked(sid string) DayTotals {
 		}
 	}
 	return t
+}
+
+// pruneLocked bounds the per-session tables (callers hold r.mu): a
+// session idle past sessionHorizon drops from them (Last stamp older
+// than the cutoff), and past maxSessions the oldest by last activity
+// drop. The confirmed baseline (Proj) survives the prune — dropping it
+// would make the session's next baseline recount its whole cumulative
+// total, not its advance since the last confirmation.
+func (r *Recorder) pruneLocked(now time.Time) {
+	cutoff := now.Add(-sessionHorizon).UnixMilli()
+	// The union of sessions present in any per-session table, baselines
+	// included: a session with only a confirmed baseline (no dedup seqs,
+	// day tables or stamp) still grows memory, and the cap pass must
+	// reach it.
+	ids := map[string]bool{}
+	for sid := range r.f.Seqs {
+		ids[sid] = true
+	}
+	for sid := range r.f.Last {
+		ids[sid] = true
+	}
+	for sid := range r.f.Days {
+		ids[sid] = true
+	}
+	for sid := range r.f.Proj {
+		ids[sid] = true
+	}
+	aged := map[string]bool{}
+	for sid := range ids {
+		// No Last stamp: the activity time is unknown, so the session is
+		// kept (the cap pass still reaches it).
+		if ts, ok := r.f.Last[sid]; ok && ts < cutoff {
+			r.dropSessionLocked(sid)
+			aged[sid] = true
+		}
+	}
+	limit := int(maxSessions.Load())
+	if len(ids)-len(aged) > limit {
+		type entry struct {
+			sid string
+			ts  int64
+		}
+		list := make([]entry, 0, len(ids))
+		for sid := range ids {
+			if aged[sid] {
+				continue
+			}
+			list = append(list, entry{sid, r.f.Last[sid]})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].ts != list[j].ts {
+				return list[i].ts < list[j].ts
+			}
+			return list[i].sid < list[j].sid
+		})
+		for _, e := range list[:len(list)-limit] {
+			r.dropSessionLocked(e.sid)
+			// A cap eviction forgets the baseline too: the session is
+			// gone entirely, so its next baseline counts from zero
+			// (like a first baseline) instead of advancing over a
+			// stamp no other table remembers.
+			delete(r.f.Proj, e.sid)
+		}
+	}
+}
+
+// dropSessionLocked removes one session's per-session state (dedup seqs,
+// the in-memory set, the last-activity stamp, the day tables) — callers
+// hold r.mu.
+func (r *Recorder) dropSessionLocked(sid string) {
+	delete(r.f.Seqs, sid)
+	delete(r.seen, sid)
+	delete(r.f.Last, sid)
+	delete(r.f.Days, sid)
 }
 
 // SessionTotal is one session's counted total (all workspaces, all days).
@@ -392,6 +498,7 @@ func (r *Recorder) flushLocked() {
 	if !r.dirty {
 		return
 	}
+	r.pruneLocked(time.Now()) // a long session's idle ones age out before the write
 	b, err := json.MarshalIndent(&r.f, "", "  ")
 	if err != nil {
 		return

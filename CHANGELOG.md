@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.0.57
+
+### Added
+
+- Support for dsh 0.3.
+- Streaming answers and thinking render incrementally as they arrive.
+- A `--stop-web` flag stops the auto-started dsh web.
+
+### Fixed
+
+- The conversation stream displays live again (its follow stream was rejected at open).
+- Large session lists no longer make the client panic and freeze.
+- Stream errors report the host's actual cause instead of an empty line.
+- History of an unknown session fails at once instead of waiting on a dead stream.
+- Host text strips terminal control characters before display.
+- Approval and question answers verify the host's accept receipt.
+- The stored launch token binds to the server that printed it.
+- Server-driven client state is bounded.
+- A crashed auto-started dsh web restarts itself.
+- A render or message-handling error no longer crashes the client.
+- Saving the config no longer corrupts the file.
+- The model list loads again on dsh 0.2 hosts.
+
+### Changed
+
+- `/status` folds cache volumes into the input totals.
+- Old usage statistics and web logs no longer pile up.
+
+### 新增
+
+- 增加对 dsh 0.3 的支持。
+- 流式回答与思考随接收增量渲染。
+- 新增 `--stop-web` 标志，停止自动启动的 dsh web。
+
+### 修复
+
+- 对话流恢复实时显示（其跟随流建立时被拒）。
+- 会话列表很大时客户端不再崩溃卡死。
+- 流错误显示宿主给出的真实原因，不再是空行。
+- 未知会话的 history 立即报错，不再空等。
+- 宿主文本显示前剥离终端控制符。
+- 审批与提问回答校验宿主的受理回执。
+- 保存的启动令牌绑定到打印它的服务器。
+- 服务器驱动的客户端状态加上界。
+- 崩溃的自动启动 dsh web 会自动重启。
+- 渲染或消息处理出错不再导致客户端崩溃。
+- 保存配置不再可能写坏文件。
+- dsh 0.2 宿主上模型列表恢复加载。
+
+### 变更
+
+- `/status` 统计将缓存量并入输入数。
+- 旧的用量统计与 web 日志不再堆积。
+
 ## 1.0.56
 
 ### Added

@@ -82,8 +82,17 @@ type muxStream struct {
 
 	// attempts binds a live model attempt (assistant-stream frames) to
 	// its (turn, step) so chunk frames can be re-emitted as legacy
-	// assistant/chunk events. Guarded by mu.
-	attempts map[string][2]int
+	// assistant/chunk events. Guarded by mu. The timestamp lets the
+	// overflow sweep retire only the long-dead entries (a whole-map
+	// clear would orphan an in-flight attempt's later chunks).
+	attempts map[string]attemptRef
+}
+
+// attemptRef is one live model attempt's binding.
+type attemptRef struct {
+	turn int
+	step int
+	at   int64 // local unix ms at start
 }
 
 type muxSub struct {
@@ -99,13 +108,15 @@ type muxSub struct {
 // re-baseline (snapshots, control and workspace baselines), which the
 // status pulse tells the app to re-baseline against.
 func (s *Stream) muxLoop(ctx context.Context) {
-	// Drop approval sides whose other half died with a previous epoch:
-	// a side waiting on a delivery the stream lost is dead weight (the
-	// host re-asks on the next turn).
-	s.conn.StaleApprovals(time.Now().Add(-2 * time.Minute))
 	var backoff time.Duration
 	lastDialFailed := false
 	for {
+		// Drop approval sides whose other half died with a previous
+		// epoch (and any that aged past 2 minutes): run this on every
+		// (re)connect — a long-lived epoch must not accumulate parked
+		// one-sided entries forever, and a replayed asked side must not
+		// join with a dead epoch's answerable eventId.
+		s.conn.StaleApprovals(time.Now().Add(-2 * time.Minute))
 		if s.conn.Token() != "" && (s.conn.Cookie() == "" || lastDialFailed) {
 			// The WS gate rejects a missing or untrusted cookie before
 			// any HTTP retry path could re-exchange it: exchange up
@@ -116,7 +127,7 @@ func (s *Stream) muxLoop(ctx context.Context) {
 			// ladder costs at most one mint per window; a failed one
 			// (host down) just costs the dial the same backoff.
 			dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = s.conn.Exchange(dctx, s.http)
+			_ = s.conn.Exchange(dctx, s.conn.ProbeClient())
 			cancel()
 		}
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -146,18 +157,11 @@ func (s *Stream) muxLoop(ctx context.Context) {
 			conn:     conn,
 			byID:     map[string]*muxSub{},
 			byAddr:   map[string]string{},
-			attempts: map[string][2]int{},
+			attempts: map[string]attemptRef{},
 		}
 		s.followMu.Lock()
 		s.mux = m
 		s.followMu.Unlock()
-		defer func() {
-			s.followMu.Lock()
-			if s.mux == m {
-				s.mux = nil
-			}
-			s.followMu.Unlock()
-		}()
 
 		// Fixed stream set: the event bus, the global control surface,
 		// and the workspace registry. Follows ride per transcript.
@@ -207,6 +211,16 @@ func (s *Stream) muxLoop(ctx context.Context) {
 		close(pingStop)
 		pingWG.Wait()
 		conn.Close(websocket.StatusNormalClosure, "")
+		// Per-epoch teardown (inline, not a loop-scoped defer: a defer
+		// here would pin every dead epoch until the process ends):
+		// forget the installed mux and end the answer token of the
+		// generation that just died.
+		s.followMu.Lock()
+		if s.mux == m {
+			s.mux = nil
+		}
+		s.followMu.Unlock()
+		s.conn.ClearClientID()
 	}
 }
 
@@ -276,7 +290,7 @@ func (m *muxStream) cancelAddr(a FollowAddr) {
 	}
 	m.mu.Unlock()
 	if ok {
-		m.send(map[string]any{"type": "cancel", "streamId": id})
+		m.send(muxMsg{Type: "cancel", StreamId: id})
 	}
 }
 
@@ -291,37 +305,62 @@ func (m *muxStream) openStream(endpoint string, a FollowAddr) {
 	}
 	m.mu.Unlock()
 
-	payload := followOpenPayload(endpoint, a)
-	m.send(map[string]any{
-		"type":     "open",
-		"streamId": id,
-		"endpoint": endpoint,
-		"payload":  payload,
-	})
+	m.send(muxMsg{Type: "open", StreamId: id, Endpoint: endpoint, Payload: mustJSON(followOpenPayload(endpoint, a))})
+}
+
+// muxMsg is one uplink control message. The shapes are fixed: the maps
+// they used to cost a key string and an allocation per send.
+type muxMsg struct {
+	Type     string          `json:"type"`
+	StreamId string          `json:"streamId"`
+	Endpoint string          `json:"endpoint,omitempty"`
+	Payload  json.RawMessage `json:"payload,omitempty"`
 }
 
 // followOpenPayload builds the open payload of one stream. A session
 // follow opts into assistantStream: the host only forwards its live model
 // frames when asked, and without those chunks no decode window is ever
 // observed, so the t/s readout has nothing to rate.
-func followOpenPayload(endpoint string, a FollowAddr) map[string]any {
+func followOpenPayload(endpoint string, a FollowAddr) followOpenArgs {
 	if endpoint != "session/follow" {
-		return map[string]any{"args": map[string]any{}}
+		return followOpenArgs{}
 	}
-	var address map[string]any
+	var address followAddress
 	if a.Kind == "subagent" {
-		address = map[string]any{
-			"kind":            "subagent",
-			"parentSessionId": a.ParentSessionId,
-			"childSessionId":  a.ChildSessionId,
-			"mode":            a.Mode,
-		}
+		address = followAddress{Kind: "subagent", ParentSessionId: a.ParentSessionId, ChildSessionId: a.ChildSessionId, Mode: a.Mode}
 	} else {
-		address = map[string]any{"kind": "session", "sessionId": a.SessionId}
+		address = followAddress{Kind: "session", SessionId: a.SessionId}
 	}
-	return map[string]any{"args": map[string]any{
-		"request": map[string]any{"address": address, "assistantStream": true},
-	}}
+	return followOpenArgs{Args: followOpenRequest{Request: &followOpenReqBody{Address: address, AssistantStream: true}}}
+}
+
+// followOpenArgs is the open payload envelope (an empty args object when
+// the stream takes no request): both fields are pointers/bools with
+// omitempty, so a stream without a request marshals exactly {"args":{}}.
+type followOpenArgs struct {
+	Args followOpenRequest `json:"args"`
+}
+
+type followOpenRequest struct {
+	Request *followOpenReqBody `json:"request,omitempty"`
+}
+
+// followOpenReqBody is the SessionFollowRequest: the host's strict args
+// descriptor carries address, activate and assistantStream as its
+// fields — assistantStream beside the request (not inside it) rejects
+// the open outright and the follow stream dies with zero frames.
+type followOpenReqBody struct {
+	Address         followAddress `json:"address"`
+	AssistantStream bool          `json:"assistantStream,omitempty"`
+}
+
+// followAddress names the follow target (session or subagent).
+type followAddress struct {
+	Kind            string `json:"kind"`
+	SessionId       string `json:"sessionId,omitempty"`
+	ParentSessionId string `json:"parentSessionId,omitempty"`
+	ChildSessionId  string `json:"childSessionId,omitempty"`
+	Mode            string `json:"mode,omitempty"`
 }
 
 func (m *muxStream) nextID() uint32 {
@@ -383,14 +422,12 @@ func (m *muxStream) route(data []byte) {
 		m.mu.Unlock()
 	case "error":
 		var e struct {
-			Error struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
 		}
 		code, message := "", ""
 		if json.Unmarshal(msg.Error, &e) == nil {
-			code, message = e.Error.Code, e.Error.Message
+			code, message = e.Code, e.Message
 		}
 		m.emitFrame(DownlinkFrame{
 			Kind:    protocol.FStreamError,
@@ -448,7 +485,15 @@ func (m *muxStream) emitEvents(value json.RawMessage) {
 		if v.Host != nil {
 			home = v.Host.Home
 		}
-		m.s.conn.SetHostFacts(v.ClientId, home)
+		// Only the installed epoch may set the facts: an unjoined
+		// reader of a dead epoch must not overwrite (or resurrect)
+		// the live generation's answer token.
+		m.s.followMu.Lock()
+		live := m.s.mux == m
+		m.s.followMu.Unlock()
+		if live {
+			m.s.conn.SetHostFacts(v.ClientId, home)
+		}
 	case "emit":
 		m.reEmit(v.Event, v.Args)
 	case "waterfall":
@@ -668,10 +713,10 @@ func (m *muxStream) emitFollow(addr FollowAddr, value json.RawMessage) {
 			// here the way the host expands it for history replay.
 			at := v.AssistantStream.ActiveAttempt
 			m.mu.Lock()
-			m.attempts[at.AttemptId] = [2]int{at.Turn, at.Step}
+			m.attempts[at.AttemptId] = attemptRef{at.Turn, at.Step, time.Now().UnixMilli()}
 			m.mu.Unlock()
 			for _, tc := range expandStreamRecords(at.Stream) {
-				m.emitChunkEvent(sid, at.Turn, at.Step, tc.time, tc.raw)
+				m.emitChunkEvent(sid, at.Turn, at.Step, tc.time, tc.chunk)
 			}
 		}
 	case "event":
@@ -708,19 +753,34 @@ func (m *muxStream) emitAssistantStream(sid string, value json.RawMessage) {
 	switch f.Type {
 	case "start":
 		m.mu.Lock()
-		if len(m.attempts) > 128 { // a lost end frame must not leak the map
-			m.attempts = map[string][2]int{}
+		if len(m.attempts) > 128 {
+			// A lost end frame must not leak the map: retire the
+			// long-dead entries first, hard-reset only if the sweep
+			// leaves the map full.
+			now := time.Now().UnixMilli()
+			for id, ref := range m.attempts {
+				if now-ref.at > 5*60*1000 {
+					delete(m.attempts, id)
+				}
+			}
+			if len(m.attempts) > 128 {
+				m.attempts = map[string]attemptRef{}
+			}
 		}
-		m.attempts[f.AttemptId] = [2]int{f.Turn, f.Step}
+		m.attempts[f.AttemptId] = attemptRef{f.Turn, f.Step, time.Now().UnixMilli()}
 		m.mu.Unlock()
 	case "chunk":
 		m.mu.Lock()
-		ts, ok := m.attempts[f.AttemptId]
+		ref, ok := m.attempts[f.AttemptId]
 		m.mu.Unlock()
 		if !ok {
 			return
 		}
-		m.emitChunkEvent(sid, ts[0], ts[1], f.Time, f.Chunk)
+		var c protocol.StreamChunk
+		if len(f.Chunk) == 0 || json.Unmarshal(f.Chunk, &c) != nil {
+			return
+		}
+		m.emitChunkEvent(sid, ref.turn, ref.step, f.Time, &c)
 	case "end":
 		m.mu.Lock()
 		delete(m.attempts, f.AttemptId)
@@ -728,12 +788,9 @@ func (m *muxStream) emitAssistantStream(sid string, value json.RawMessage) {
 		if f.Outcome != nil && f.Outcome.Kind == "abandoned" {
 			m.emitFrame(DownlinkFrame{
 				Kind: protocol.FMuxEvent,
-				Payload: mustJSON(protocol.MuxSessionEvent{
-					Type:      protocol.FMuxEvent,
-					SessionId: sid,
-					Event: protocol.SessionEvent{Type: "assistant/stream-end", Time: time.Now().UnixMilli(),
-						Data: mustJSON(map[string]any{"outcome": "abandoned"})},
-				}),
+				Sess: sid,
+				Event: &protocol.SessionEvent{Type: "assistant/stream-end", Time: time.Now().UnixMilli(),
+					Data: mustJSON(protocol.StreamEndData{Outcome: "abandoned"})},
 			})
 		}
 	}
@@ -741,30 +798,25 @@ func (m *muxStream) emitAssistantStream(sid string, value json.RawMessage) {
 
 // emitChunkEvent re-emits one StreamChunk as a synthetic assistant/chunk
 // event (seq 0: the fold accepts synthetic events below the watermark).
-func (m *muxStream) emitChunkEvent(sid string, turn, step int, when int64, chunk json.RawMessage) {
-	if len(chunk) == 0 {
-		return
-	}
+// The frame carries the decoded delta: the pump pays no JSON on the hot
+// path.
+func (m *muxStream) emitChunkEvent(sid string, turn, step int, when int64, c *protocol.StreamChunk) {
 	if when == 0 {
 		when = time.Now().UnixMilli()
 	}
-	data, err := json.Marshal(map[string]any{"turn": turn, "step": step, "chunk": chunk})
-	if err != nil {
-		return
-	}
 	m.emitFrame(DownlinkFrame{
-		Kind: protocol.FMuxEvent,
-		Payload: mustJSON(protocol.MuxSessionEvent{
-			Type:      protocol.FMuxEvent,
-			SessionId: sid,
-			Event:     protocol.SessionEvent{Type: "assistant/chunk", Time: when, Data: data},
-		}),
+		Kind:  protocol.FMuxEvent,
+		Event: &protocol.SessionEvent{Type: "assistant/chunk", Time: when},
+		Sess:  sid,
+		Chunk: c,
+		Turn:  turn,
+		Step:  step,
 	})
 }
 
 type timedChunk struct {
-	time int64
-	raw  json.RawMessage
+	time  int64
+	chunk *protocol.StreamChunk
 }
 
 // expandStreamRecords expands the compact AssistantStreamRecord form
@@ -784,10 +836,10 @@ func expandStreamRecords(records []json.RawMessage) []timedChunk {
 		switch head.Type {
 		case "chunk":
 			var v struct {
-				Time  int64           `json:"time"`
-				Chunk json.RawMessage `json:"chunk"`
+				Time  int64                 `json:"time"`
+				Chunk *protocol.StreamChunk `json:"chunk"`
 			}
-			if json.Unmarshal(rec, &v) == nil && len(v.Chunk) > 0 {
+			if json.Unmarshal(rec, &v) == nil && v.Chunk != nil {
 				out = append(out, timedChunk{v.Time, v.Chunk})
 			}
 		case "text-chunks", "reasoning-chunks", "tool-call-chunks":
@@ -803,33 +855,30 @@ func expandStreamRecords(records []json.RawMessage) []timedChunk {
 			if json.Unmarshal(rec, &v) != nil {
 				continue
 			}
+			ctype := "text-delta"
 			members := v.Texts
-			if head.Type == "tool-call-chunks" {
-				members = v.Args
+			switch head.Type {
+			case "reasoning-chunks":
+				ctype = "reasoning-delta"
+			case "tool-call-chunks":
+				ctype, members = "tool-call-delta", v.Args
 			}
 			t := v.Time0
 			for i, mem := range members {
 				if i > 0 && i-1 < len(v.Dt) {
 					t += v.Dt[i-1]
 				}
-				var chunk any
-				switch head.Type {
-				case "text-chunks":
-					chunk = map[string]any{"type": "text-delta", "index": v.Index, "text": mem}
-				case "reasoning-chunks":
-					chunk = map[string]any{"type": "reasoning-delta", "index": v.Index, "text": mem}
+				var c protocol.StreamChunk
+				switch ctype {
+				case "text-delta", "reasoning-delta":
+					c = protocol.StreamChunk{Type: ctype, Index: v.Index, Text: mem}
 				default:
-					tc := map[string]any{"type": "tool-call-delta", "index": v.Index, "id": v.Id, "argumentsDelta": mem}
+					c = protocol.StreamChunk{Type: ctype, Index: v.Index, Id: v.Id, ArgumentsDelta: mem}
 					if v.Name != nil {
-						tc["name"] = *v.Name
+						c.Name = *v.Name
 					}
-					chunk = tc
 				}
-				raw, err := json.Marshal(chunk)
-				if err != nil {
-					continue
-				}
-				out = append(out, timedChunk{t, raw})
+				out = append(out, timedChunk{t, &c})
 			}
 		}
 	}
@@ -872,11 +921,10 @@ func (m *muxStream) handleFollowEvent(sid string, ev protocol.SessionEvent) {
 		}
 	}
 	// Every log event (including the approval ones: the transcript
-	// renders them) rides the legacy session/event frame.
-	m.emitFrame(DownlinkFrame{
-		Kind:    protocol.FMuxEvent,
-		Payload: mustJSON(protocol.MuxSessionEvent{Type: protocol.FMuxEvent, SessionId: sid, Event: ev}),
-	})
+	// renders them) rides the legacy session/event frame. The event is
+	// already decoded: carry it, skip the envelope re-pack.
+	cp := ev
+	m.emitFrame(DownlinkFrame{Kind: protocol.FMuxEvent, Sess: sid, Event: &cp})
 }
 
 // emitProjection emits one legacy projection frame.
@@ -1093,5 +1141,5 @@ func (s *Stream) dialect(ctx context.Context) (Dialect, error) {
 	if d := s.conn.Dialect(); d != 0 {
 		return d, nil
 	}
-	return s.conn.Detect(ctx, s.http)
+	return s.conn.Detect(ctx, s.conn.ProbeClient())
 }

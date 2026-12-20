@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"dsh-cli/internal/protocol"
 
@@ -30,7 +31,10 @@ type fakeNewHost struct {
 	argLog  []string // "<method> <args-json>" per unary hit
 	pageSeq int64    // the session log tail seq the page endpoint sees
 
+	gen02 bool // answer as a gated 0.2 host: 404 the routes 0.3 renamed
+
 	selectModel any // the session/selectModel reply (default: {})
+	resultReply any // the $events/result reply (default: {"ok":true})
 }
 
 func newFakeNewHost(t *testing.T, token string) *fakeNewHost {
@@ -136,6 +140,15 @@ func (f *fakeNewHost) mux(w http.ResponseWriter, r *http.Request) {
 			Type     string `json:"type"`
 			StreamId string `json:"streamId"`
 			Endpoint string `json:"endpoint"`
+			Payload  struct {
+				Args struct {
+					Request struct {
+						Address struct {
+							SessionId string `json:"sessionId"`
+						} `json:"address"`
+					} `json:"request"`
+				} `json:"args"`
+			} `json:"payload"`
 		}
 		if json.Unmarshal(data, &msg) != nil {
 			continue
@@ -149,6 +162,14 @@ func (f *fakeNewHost) mux(w http.ResponseWriter, r *http.Request) {
 				"type": "ready", "clientId": "cli-1", "host": map[string]any{"home": "/tmp/fakehome"},
 			}})
 		case "session/follow":
+			// "missing" answers like the gateway rejects an unknown
+			// session: a flat error frame (no snapshot ever arrives).
+			if msg.Payload.Args.Request.Address.SessionId == "missing" {
+				send(map[string]any{"type": "error", "streamId": msg.StreamId, "error": map[string]any{
+					"code": "session/not-found", "message": "session missing not found",
+				}})
+				continue
+			}
 			f.mu.Lock()
 			seq := f.pageSeq
 			f.mu.Unlock()
@@ -170,10 +191,40 @@ func (f *fakeNewHost) unary(w http.ResponseWriter, env protocol.Envelope, r *htt
 		Args json.RawMessage `json:"args"`
 	}
 	_ = json.Unmarshal(env.Payload, &ap)
+	// The route generations: 0.3 renamed the catalog, the interrupt, and
+	// the desktop-open pair; each build 404s the other generation's
+	// spelling (the fallback under test).
+	switch env.Method {
+	case "models/catalog", "subagents/interruptByUser", "desktopFiles/canOpen", "desktopFiles/open":
+		if f.gen02 {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, "not found")
+			return
+		}
+	case "session/modelCatalog", "subagents/interruptByParent", "session/canOpenWorkspacePath", "session/openWorkspacePath":
+		if !f.gen02 {
+			w.WriteHeader(http.StatusNotFound)
+			io.WriteString(w, "not found")
+			return
+		}
+	}
 	var value any
 	switch env.Method {
-	case "session/modelCatalog":
+	case "models/catalog":
 		value = map[string]any{"default": map[string]any{"provider": "deepseek", "model": "chat"}}
+	case "session/modelCatalog":
+		value = map[string]any{
+			"default": map[string]any{"provider": "deepseek", "model": "chat"},
+			"groups": []any{map[string]any{"id": "deepseek", "name": "DeepSeek", "models": []any{
+				map[string]any{"id": "chat", "name": "DeepSeek Chat"},
+			}}},
+		}
+	case "subagents/interruptByParent":
+		value = map[string]any{"accepted": true}
+	case "llm/discoverModels":
+		value = []any{}
+	case "session/canOpenWorkspacePath":
+		value = true
 	case "session/selectModel":
 		f.mu.Lock()
 		v := f.selectModel
@@ -182,7 +233,7 @@ func (f *fakeNewHost) unary(w http.ResponseWriter, env protocol.Envelope, r *htt
 			v = map[string]any{}
 		}
 		value = v
-	case "session/canOpenWorkspacePath":
+	case "desktopFiles/canOpen":
 		value = true
 	case "session/list":
 		value = protocol.SessionListResponse{Items: []protocol.SessionSummary{{SessionId: "s1", UpdatedAt: 5, Running: false}}}
@@ -205,7 +256,14 @@ func (f *fakeNewHost) unary(w http.ResponseWriter, env protocol.Envelope, r *htt
 			"hasMore": false,
 		}
 	case "$events/result":
-		value = map[string]any{"ok": true}
+		f.mu.Lock()
+		rr := f.resultReply
+		f.mu.Unlock()
+		if rr != nil {
+			value = rr
+		} else {
+			value = map[string]any{"ok": true}
+		}
 	case "agentPresets/select":
 		value = "minimal"
 	case "permissionPresets/catalog":
@@ -273,6 +331,29 @@ func TestDialectDetect(t *testing.T) {
 	ld, _ := ConnFor(legacy.URL).Detect(context.Background(), legacy.Client())
 	if ld != DialectOld {
 		t.Fatalf("legacy dialect = %v, want DialectOld", ld)
+	}
+}
+
+// TestDialectDetectGatePage pins the 0.3 gate: the index 401 answers an
+// HTML sign-in page whose token form sits past a kilobyte of styles.
+// Reading only the head (or matching only the plain-text line) reads
+// the gate as legacy and the whole boot misses the cookie exchange.
+func TestDialectDetectGatePage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		io.WriteString(w, `<!doctype html><html><head><title>Connect to this Host</title><style>`)
+		io.WriteString(w, strings.Repeat("/* css */", 600)) // push the body past 1KB
+		io.WriteString(w, `</style></head><body><main><section id="auth-card">`+
+			`<form id="token-form" action="./" method="get"><input name="token">`+
+			`</form></section></main></body></html>`)
+	}))
+	defer srv.Close()
+	d, err := ConnFor(srv.URL).Detect(context.Background(), srv.Client())
+	if err != nil {
+		t.Fatalf("detect: %v", err)
+	}
+	if d != DialectNew {
+		t.Fatalf("dialect = %v, want DialectNew off the sign-in page", d)
 	}
 }
 
@@ -395,6 +476,30 @@ func TestHistoryThroughSeq(t *testing.T) {
 	f.mu.Unlock()
 	if !strings.Contains(log, `"throughSeq":42`) {
 		t.Fatalf("page request = %q, want throughSeq 42 from the follow snapshot", log)
+	}
+}
+
+// TestHistoryPeekFollowErrorFrame pins the throwaway peek's fast fail:
+// an error frame on the peek stream must surface the host's cause
+// immediately (an unhandled frame stalled the read to its deadline and
+// reported a context error instead).
+func TestHistoryPeekFollowErrorFrame(t *testing.T) {
+	f := newFakeNewHost(t, "tok")
+	c := New(f.URL)
+	c.conn.SetToken("tok")
+	if err := c.conn.Exchange(context.Background(), c.http); err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+	start := time.Now()
+	cur, err := c.peekFollow(context.Background(), "missing")
+	if err == nil {
+		t.Fatalf("peekFollow = %d, nil error, want the host's not-found cause", cur)
+	}
+	if !strings.Contains(err.Error(), "session/not-found") || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("peekFollow error = %v, want the host code and message", err)
+	}
+	if d := time.Since(start); d > 1*time.Second {
+		t.Fatalf("peekFollow took %s, want the error frame to fail fast (not the read deadline)", d)
 	}
 }
 

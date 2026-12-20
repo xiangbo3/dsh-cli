@@ -5,12 +5,32 @@ package ui
 
 import (
 	"strings"
+	"unicode"
 
 	"dsh-cli/internal/i18n"
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/mattn/go-runewidth"
 )
+
+// sanitizePaste drops control runes the terminal would interpret from
+// pasted or clipboard text (G1: the bar renders its buffer raw into
+// every frame — typed keys can never carry ESC/BEL, planted clipboard
+// content can). Newlines ride the bar (it wraps them); tabs stay.
+func sanitizePaste(s string) string {
+	if !strings.ContainsFunc(s, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
 
 // slashCmd is one candidate in the slash menu.
 type slashCmd struct {
@@ -622,7 +642,7 @@ func (in *inputLine) paste(text string) {
 	}
 	in.histDetach()
 	in.clampCaret()
-	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = sanitizePaste(strings.ReplaceAll(text, "\r\n", "\n"))
 	in.insertRunes([]rune(text))
 	in.sel.reset()
 }
@@ -1079,9 +1099,26 @@ func (e *lineEdit) insert(ch rune) {
 	e.insertRunes([]rune{ch})
 }
 
+// clampCaret repairs a caret or pick anchor that outran the buffer (the
+// inputLine contract, kept here too: a host-seeded editor value makes
+// len(string) bytes over a []rune buffer, and the next slice would
+// fault). The insert/delete choke points call it before any val slice.
+func (e *lineEdit) clampCaret() {
+	if e.cur > len(e.val) {
+		e.cur = len(e.val)
+	}
+	if e.cur < 0 {
+		e.cur = 0
+	}
+	if e.sel.anchor > len(e.val) {
+		e.sel.anchor = len(e.val)
+	}
+}
+
 // insertRunes inserts runes at the caret, replacing an active pick
 // (editor convention: a keystroke over a selection replaces it).
 func (e *lineEdit) insertRunes(rs []rune) {
+	e.clampCaret()
 	if lo, hi, active := e.sel.span(e.cur); active {
 		e.val = append(e.val[:lo], append(rs, e.val[hi:]...)...)
 		e.cur = lo + len(rs)
@@ -1097,6 +1134,7 @@ func (e *lineEdit) insertRunes(rs []rune) {
 // inserted (an empty paste is dropped, no error of its own).
 func (e *lineEdit) paste(text string) bool {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = sanitizePaste(text)
 	if text == "" {
 		return false
 	}
@@ -1113,6 +1151,7 @@ func (e *lineEdit) paste(text string) bool {
 }
 
 func (e *lineEdit) delBack() {
+	e.clampCaret()
 	if lo, hi, active := e.sel.span(e.cur); active {
 		e.val = append(e.val[:lo], e.val[hi:]...)
 		e.cur = lo
@@ -1126,6 +1165,7 @@ func (e *lineEdit) delBack() {
 }
 
 func (e *lineEdit) delFwd() {
+	e.clampCaret()
 	if lo, hi, active := e.sel.span(e.cur); active {
 		e.val = append(e.val[:lo], e.val[hi:]...)
 		e.cur = lo

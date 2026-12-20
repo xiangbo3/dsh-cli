@@ -13,3 +13,9 @@
 # git
 /.git/
 /.gitignore
+/.gomodcache/
+/.audit/
+
+# debug dumps
+/web
+/web.mem

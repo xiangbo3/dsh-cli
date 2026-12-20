@@ -43,7 +43,14 @@ type transCache struct {
 	lastRender []time.Time
 	lastLen    []int
 	pending    []bool
-	lines      []string
+	// stream: prefix-incremental render state of the in-flight streaming
+	// item, keyed by wrap width (see streamBlock).
+	stream map[int]*streamState
+	lines  []string
+	// starts[i] is the offset of itemsRender[i] in lines (valid while
+	// lines is built from the current itemsRender): a single changed
+	// item splices its block into lines instead of rebuilding all.
+	starts []int
 }
 
 // Streaming throttle bounds: a whole-item re-render happens only once at
@@ -65,6 +72,8 @@ func newTransCache() *transCache { return &transCache{} }
 // when the line set changed.
 func (c *transCache) apply(m *Model, items []*core.Item) bool {
 	changed := false
+	shapeChanged := false
+	var changedIdx []int
 	now := time.Now()
 	if c.sessID != m.activeID() || c.width != m.transcriptWidth() || c.verbose != m.verbose ||
 		c.label != m.ctxLabel() {
@@ -79,8 +88,11 @@ func (c *transCache) apply(m *Model, items []*core.Item) bool {
 		c.lastRender = nil
 		c.lastLen = nil
 		c.pending = nil
+		c.stream = nil
+		c.starts = nil
 		c.lines = nil
 		changed = true
+		shapeChanged = true
 	}
 	structural := len(items) != len(c.gens)
 	if n := len(items); n < len(c.itemsRender) {
@@ -91,7 +103,9 @@ func (c *transCache) apply(m *Model, items []*core.Item) bool {
 		c.lastRender = c.lastRender[:n]
 		c.lastLen = c.lastLen[:n]
 		c.pending = c.pending[:n]
+		c.starts = c.starts[:n]
 		changed = true
+		shapeChanged = true
 	}
 	for i := len(c.gens); i < len(items); i++ {
 		c.itemsRender = append(c.itemsRender, renderItem(m, items[i], c.width, c.label))
@@ -102,6 +116,7 @@ func (c *transCache) apply(m *Model, items []*core.Item) bool {
 		c.lastLen = append(c.lastLen, itemSize(items[i]))
 		c.pending = append(c.pending, false)
 		changed = true
+		shapeChanged = true
 	}
 	for i := 0; i < len(items) && i < len(c.gens); i++ {
 		it := items[i]
@@ -115,6 +130,7 @@ func (c *transCache) apply(m *Model, items []*core.Item) bool {
 				c.lastLen[i] = itemSize(it)
 				c.pending[i] = false
 				changed = true
+				changedIdx = append(changedIdx, i)
 			}
 			continue
 		}
@@ -139,10 +155,44 @@ func (c *transCache) apply(m *Model, items []*core.Item) bool {
 		c.lastLen[i] = itemSize(it)
 		c.pending[i] = false
 		changed = true
+		changedIdx = append(changedIdx, i)
+	}
+	if !shapeChanged && len(changedIdx) == 1 && len(c.starts) == len(c.itemsRender) {
+		// Single-item change: splice only its block into lines, in
+		// place — the common streaming publish (same row count) pays
+		// one block copy instead of rebuilding the whole line table.
+		i := changedIdx[0]
+		start := c.starts[i]
+		end := len(c.lines)
+		if i+1 < len(c.starts) {
+			end = c.starts[i+1]
+		}
+		blk := c.itemsRender[i]
+		delta := len(blk) - (end - start)
+		switch {
+		case delta == 0:
+			copy(c.lines[start:end], blk)
+		case delta < 0:
+			copy(c.lines[start:], blk)
+			copy(c.lines[start+len(blk):], c.lines[end:])
+			c.lines = c.lines[:len(c.lines)+delta]
+		default:
+			// Grow by delta (reallocates only when capacity runs out),
+			// then shift the tail right and drop the block in.
+			c.lines = append(c.lines, make([]string, delta)...)
+			copy(c.lines[end+delta:], c.lines[end:])
+			copy(c.lines[start:], blk)
+		}
+		for j := i + 1; j < len(c.starts); j++ {
+			c.starts[j] += delta
+		}
+		return true
 	}
 	if changed {
+		c.starts = c.starts[:0]
 		c.lines = nil
 		for _, blk := range c.itemsRender {
+			c.starts = append(c.starts, len(c.lines))
 			c.lines = append(c.lines, blk...)
 		}
 	}
@@ -450,6 +500,312 @@ func expandTabs(s string) string {
 // renderItem turns one transcript item into styled lines. label is the
 // model label baked into assistant headers, resolved once per apply pass
 // (one cheap store read instead of one snapshot per item).
+// streamState is the render cache of the in-flight streaming item
+// (m.streamGen) at one wrap width: a streaming item re-renders on every
+// publish, and running the whole answer through goldmark each time is
+// O(text) per delta. Instead the stable prefix of each block — the part
+// future appends cannot rewrite (see splitStable) — keeps its rendered
+// rows and only the open tail goes through the pipeline.
+type streamState struct {
+	gen    int
+	blocks []streamBlockState
+}
+
+// streamBlockState is the prefix state of one block.
+type streamBlockState struct {
+	covered string   // prefix text the rows render (grows only)
+	rows    []string // rendered rows of covered
+	// line marks covered as ending inside a code fence (a line boundary
+	// rather than a block one); mark is that fence's opener.
+	line bool
+	mark string
+}
+
+// fenceRun counts the run of fence characters at the start of s.
+func fenceRun(s string) int {
+	n := 0
+	for n < len(s) && (s[n] == '`' || s[n] == '~') {
+		n++
+	}
+	return n
+}
+
+// splitStable splits streaming markdown into a stable prefix and the open
+// tail: a boundary is a point future appends cannot rewrite — a blank
+// line outside a code fence (it closes every block markdown can build) or
+// a completed line inside an open fence (code rows render independently,
+// so a long fence streams line by line). line says the seam between
+// prefix and tail sits inside one fence (no blank line between them, the
+// tail re-enters the fence with its opener carried); otherwise the seam
+// is between blocks. mark is the fence opener on a line seam.
+func splitStable(text string) (prefix, tail string, line bool, mark string) {
+	var fence rune // 0: outside a fence
+	opener := ""
+	last, lastLine, lastMark := -1, false, ""
+	for start := 0; start < len(text); {
+		rest := text[start:]
+		nl := strings.IndexByte(rest, '\n')
+		var ln string
+		if nl < 0 {
+			ln = rest
+		} else {
+			ln = rest[:nl]
+		}
+		t := strings.TrimLeft(ln, " \t")
+		switch {
+		case fence != 0:
+			if t != "" && rune(t[0]) == fence && fenceRun(t) == len(t) {
+				fence = 0
+			} else if nl >= 0 && (t != "" || start+nl+1 < len(text)) {
+				// A blank code row at the very end of the text is trimmed
+				// from the render, so it stays in the open tail until
+				// content follows it.
+				last, lastLine, lastMark = start+nl+1, true, opener
+			}
+		case fenceRun(t) >= 3 && (t[0] == '`' || t[0] == '~'):
+			fence, opener = rune(t[0]), t
+		case t == "":
+			if nl >= 0 {
+				last, lastLine, lastMark = start+nl+1, false, ""
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		start += nl + 1
+	}
+	if last < 0 {
+		return "", text, false, ""
+	}
+	prefix = text[:last]
+	if lastLine {
+		return prefix, lastMark + "\n" + text[last:], true, lastMark
+	}
+	return prefix, text[last:], false, ""
+}
+
+// isBlankRow reports a row with no visible content: the markdown pipeline
+// leaves artifacts as rows of styled spaces.
+func isBlankRow(s string) bool {
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == 0x1b {
+			if i+1 < len(s) && s[i+1] == '[' {
+				j := i + 2
+				for j < len(s) && s[j] >= 0x20 && s[j] <= 0x3f {
+					j++
+				}
+				if j < len(s) {
+					i = j + 1
+					continue
+				}
+			}
+			i += 2
+			continue
+		}
+		if c != ' ' && c != '\t' {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+// trimBlankEnd drops the trailing blank-ish rows: the pipeline's separator
+// row after a block takes a form that depends on what follows (a bare
+// reset after a heading, nothing after prose), so the cached prefix keeps
+// none and the seam supplies the single blank row.
+func trimBlankEnd(rows []string) []string {
+	for len(rows) > 0 && isBlankRow(rows[len(rows)-1]) {
+		rows = rows[:len(rows)-1]
+	}
+	return rows
+}
+
+// seamJoin stitches a cached prefix run and a fresh run (a newly covered
+// chunk or the open tail). separate marks a block seam: exactly one blank
+// row between the runs; a line seam inside one code fence gets none.
+// freshText is the text the fresh run rendered: a run opening with a
+// fence or list carries the pipeline's artifact row, which merges with
+// the block separator instead of adding to it.
+func seamJoin(prefix, fresh []string, freshText string, separate bool) []string {
+	if len(prefix) == 0 {
+		return fresh
+	}
+	if len(fresh) > 0 && isBlankRow(fresh[0]) && opensBlock(freshText) {
+		fresh = fresh[1:]
+	}
+	if separate && len(fresh) > 0 && isHeading(freshText) && !isBlankRow(fresh[0]) {
+		// A heading after any earlier block renders with a bare reset
+		// fused onto its first line; a standalone render lacks it. An
+		// empty H1 renders a blank row, which carries no reset.
+		fresh[0] = "\x1b[0m" + fresh[0]
+	}
+	if len(fresh) == 0 {
+		// An empty fence renders as a single blank row: on a block seam
+		// that row IS the separator, keep exactly one.
+		if separate {
+			prefix = append(prefix, "")
+		}
+		return prefix
+	}
+	if !separate {
+		return append(prefix, fresh...)
+	}
+	// The prefix may already end blank (an empty-fence row landed there):
+	// add the separator only when it is missing.
+	if !isBlankRow(prefix[len(prefix)-1]) {
+		prefix = append(prefix, "")
+	}
+	return append(prefix, fresh...)
+}
+
+// opensBlock reports whether text opens a code fence or list — the block
+// types whose render carries the leading artifact row. A bare marker (no
+// space yet, mid-keystroke) counts too: on a seam it cannot be a setext
+// underline or code, only the start of a list.
+func opensBlock(text string) bool {
+	t := strings.Trim(strings.TrimLeft(text, " \t"), " \t\n")
+	if t == "" {
+		return false
+	}
+	if fenceRun(t) >= 3 {
+		return true
+	}
+	if (t[0] == '-' || t[0] == '*' || t[0] == '+') && (len(t) == 1 || t[1] == ' ') {
+		return true
+	}
+	if len(t) > 2 && t[0] >= '1' && t[0] <= '9' && (t[1] == '.' || t[1] == ')') && t[2] == ' ' {
+		return true
+	}
+	return false
+}
+
+// isHeading reports whether text's first line is an ATX heading: a run of
+// one to six '#' followed by end-of-line or a space.
+func isHeading(text string) bool {
+	t := strings.SplitN(text, "\n", 2)[0]
+	t = strings.TrimLeft(t, " \t")
+	n := 0
+	for n < len(t) && t[n] == '#' {
+		n++
+	}
+	if n < 1 || n > 6 {
+		return false
+	}
+	return n == len(t) || t[n] == ' '
+}
+
+// streamBlock renders one text or reasoning block of the in-flight
+// streaming item: the stable prefix of the block keeps its rendered rows
+// across publishes (see splitStable) and only the open tail runs through
+// the markdown pipeline. final marks a block the stream has moved past:
+// its text cannot grow any more, so it renders whole, once.
+func (m *Model) streamBlock(bi int, text string, final bool, width int, doc string) []string {
+	st := m.trans.stream[width]
+	if st == nil {
+		if m.trans.stream == nil {
+			m.trans.stream = map[int]*streamState{}
+		}
+		st = &streamState{}
+		m.trans.stream[width] = st
+	}
+	if st.gen != m.streamGen {
+		st.gen = m.streamGen
+		st.blocks = nil
+	}
+	for len(st.blocks) <= bi {
+		st.blocks = append(st.blocks, streamBlockState{})
+	}
+	bs := &st.blocks[bi]
+	var prefix, tail, mark string
+	var line bool
+	if final {
+		prefix, tail = text, ""
+	} else {
+		prefix, tail, line, mark = splitStable(text)
+	}
+	switch {
+	case bs.covered == text:
+		// The text stopped growing (or the block settled): the rows are
+		// already the whole render.
+	case final || bs.covered == "":
+		// A settled block renders whole, once (its closer cannot join the
+		// per-line cache); a fresh prefix renders whole too.
+		bs.covered = prefix
+		bs.rows = trimBlankEnd(m.mdRender(prefix, width, doc))
+		bs.line, bs.mark = line, mark
+	case !strings.HasPrefix(text, bs.covered):
+		// The block text was replaced outright: rebase the prefix.
+		bs.covered = prefix
+		bs.rows = trimBlankEnd(m.mdRender(prefix, width, doc))
+		bs.line, bs.mark = line, mark
+	case len(prefix) > len(bs.covered) && strings.HasPrefix(prefix, bs.covered):
+		// A boundary advanced: the newly covered run renders alone — one
+		// mini fence when it continues an open fence — and is spliced
+		// behind the cached rows.
+		rawRun := prefix[len(bs.covered):]
+		rendered := rawRun
+		var fresh []string
+		if bs.line {
+			// The run re-enters the fence with its opener; the closer is
+			// added only when the run itself does not carry one (a run
+			// may end where the fence closes).
+			rendered = bs.mark + "\n" + strings.TrimRight(rawRun, "\n") + "\n"
+			if !runCloses(rawRun, bs.mark) {
+				rendered += fenceClose(bs.mark)
+			}
+			fresh = m.mdRender(rendered, width, doc)
+		} else {
+			fresh = m.mdRender(rawRun, width, doc)
+		}
+		joined := seamJoin(bs.rows, fresh, rendered, !bs.line)
+		if !line {
+			// The run ends outside a fence: the trailing blank row is a
+			// separator artifact (a code seam may end on a blank code
+			// row, which is content).
+			joined = trimBlankEnd(joined)
+		}
+		bs.rows = joined
+		bs.covered = prefix
+		bs.line, bs.mark = line, mark
+	}
+	tailRows := m.mdRender(tail, width, doc)
+	if bs.covered == "" {
+		// No stable boundary yet: the tail is the whole text; keep its
+		// rendering untouched.
+		return tailRows
+	}
+	if tail == "" {
+		// The text ends at a boundary: the whole render owns that trailing
+		// separator row, in whatever form the pipeline gives it.
+		return m.mdRender(text, width, doc)
+	}
+	return seamJoin(bs.rows, tailRows, tail, !line)
+}
+
+func fenceClose(mark string) string {
+	c := string(mark[0])
+	return c + c + c
+}
+
+// runCloses reports whether run carries the closer of the fence opened by
+// mark: a line of the mark's fence character with no other content.
+func runCloses(run, mark string) bool {
+	c := rune(mark[0])
+	for _, ln := range strings.Split(strings.TrimRight(run, "\n"), "\n") {
+		t := strings.TrimLeft(ln, " \t")
+		n := 0
+		for n < len(t) && rune(t[n]) == c {
+			n++
+		}
+		if n >= 3 && n == len(t) {
+			return true
+		}
+	}
+	return false
+}
+
 func renderItem(m *Model, it *core.Item, width int, label string) []string {
 	th := m.th
 	switch it.Kind {
@@ -554,15 +910,23 @@ func renderAssistant(m *Model, it *core.Item, width int, label string) []string 
 	// user's voice and interactive surfaces.
 	header := th.Subtle().Render(padCell(name, 7))
 	usedHeader := false
+	streaming := m.streamGen != 0 && m.streamGen == it.Gen
 	var out []string
-	for _, b := range it.Blocks {
+	for bi, b := range it.Blocks {
+		final := bi+1 < len(it.Blocks)
 		switch b.Kind {
 		case "text":
 			if !usedHeader {
 				out = append(out, header)
 				usedHeader = true
 			}
-			out = append(out, indentLines(m.mdRender(b.Text, width-2, ""), "  ")...)
+			var rows []string
+			if streaming {
+				rows = m.streamBlock(bi, b.Text, final, width-2, "")
+			} else {
+				rows = m.mdRender(b.Text, width-2, "")
+			}
+			out = append(out, indentLines(rows, "  ")...)
 		case "reasoning":
 			if !m.verbose {
 				out = append(out, th.Faint().Render(m.loc.T("transcript.think.fold", th.Glyph.Thought,
@@ -572,7 +936,13 @@ func renderAssistant(m *Model, it *core.Item, width int, label string) []string 
 				// Reasoning is model prose: markdown-rendered in the faint
 				// voice, so lists and code inside a chain of thought read
 				// like the answer does, just quieter.
-				out = append(out, indentLines(m.mdRender(b.Text, width-6, th.CFaint), "    ")...)
+				var rows []string
+				if streaming {
+					rows = m.streamBlock(bi, b.Text, final, width-6, th.CFaint)
+				} else {
+					rows = m.mdRender(b.Text, width-6, th.CFaint)
+				}
+				out = append(out, indentLines(rows, "    ")...)
 			}
 		case "tool":
 			if !usedHeader {

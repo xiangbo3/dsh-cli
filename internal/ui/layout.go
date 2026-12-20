@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -47,11 +48,11 @@ func (m *Model) verbs() []string {
 // a steady screen is painted once and a garbled row never heals.
 const repaintMarker = "\x1b[0m"
 
-// View renders the whole frame: a flat top bar over a hairline rule, the
+// view renders the whole frame: a flat top bar over a hairline rule, the
 // pane area (transcript / dock separated by gutters), a centered session
 // window popup when it is open, and a second rule above the input deck
-// (queue, slash menu, input, status).
-func (m *Model) View() string {
+// (queue, slash menu, input, status). View fences it (fence.go).
+func (m *Model) view() string {
 	m.updateTermTitle()
 	// The boot splash owns the whole screen until it is dismissed by time
 	// or by a keypress.
@@ -247,6 +248,28 @@ func (m *Model) frameInput(w int, rows []string) []string {
 // bottom status line no longer carries it) — and live turn state on the
 // right; the hairline rule below it is drawn by View.
 func (m *Model) topBar(w int) string {
+	// Idle frames repeat the same bar: memoize by (width, store rev,
+	// second, active session, staged pick, locale, theme). A running
+	// turn's sweep/verb move on a finer clock, so bypass while running.
+	sec := m.now.Unix()
+	if m.now.IsZero() {
+		sec = time.Now().Unix()
+	}
+	extra := ""
+	if m.stagedModel != nil {
+		extra = m.stagedModel.Provider + "\x00" + m.stagedModel.Model + "\x00" + m.stagedModel.ReasoningEffort
+	}
+	if v, ok := m.topCache.lookup(w, m.st.Rev(), sec, m.activeID(), m.loc, m.th.styleGen, extra); ok {
+		if snap := m.st.Get(m.activeID()); snap == nil || !snap.Running {
+			return v
+		}
+	}
+	out := m.topBarUncached(w)
+	m.topCache.store(w, m.st.Rev(), sec, m.activeID(), m.loc, m.th.styleGen, extra, out)
+	return out
+}
+
+func (m *Model) topBarUncached(w int) string {
 	th := m.th
 	title := m.loc.T("no.session")
 	// The model name + reasoning effort readout (former bottom-line slot).
@@ -452,6 +475,11 @@ func (m *Model) ctxUsage() (used, window, pct int, known bool) {
 		prov, model = snap.Ctx.Provider, snap.Ctx.Model
 	}
 	window = m.st.ModelWindow(prov, model)
+	// window*100 must stay in int32 range on 386 builds.
+	const maxWindow = 1 << 24
+	if window > maxWindow {
+		window = maxWindow
+	}
 	clamp := func(p int) int {
 		if p > 100 {
 			return 100
@@ -461,6 +489,9 @@ func (m *Model) ctxUsage() (used, window, pct int, known bool) {
 	if cp := snap.CtxPressure; cp != nil && cp.ContextWindow > 0 {
 		if window <= 0 {
 			window = cp.ContextWindow
+			if window > maxWindow {
+				window = maxWindow
+			}
 		}
 		// pressureTokens is the last request's view: it holds still
 		// while a turn streams. projectedTokens is the host's running
@@ -470,15 +501,27 @@ func (m *Model) ctxUsage() (used, window, pct int, known bool) {
 		if used <= 0 {
 			used = cp.PressureTokens
 		}
+		// Host-chosen ints: floor at zero and cap the ratio input so a
+		// negative or absurd value cannot drive the bar's strings.Repeat
+		// negative (a View panic is a server-driven client stop).
+		if used < 0 {
+			used = 0
+		}
+		if used > window*100 {
+			used = window * 100
+		}
 		// The footprint stays truthful across a window change (it can
 		// exceed a smaller new window); only the bar caps.
-		return used, window, clamp(used * 100 / window), true
+		return used, window, clamp(int(int64(used) * 100 / int64(window))), true
 	}
 	if window <= 0 {
 		if snap.Ctx == nil || snap.Ctx.ContextWindow <= 0 {
 			return 0, 0, 0, false
 		}
 		window = snap.Ctx.ContextWindow
+	}
+	if window > maxWindow {
+		window = maxWindow // host-chosen magnitude: keep used*100 in range
 	}
 	var last *protocol.TokenUsage
 	for i := len(snap.Items) - 1; i >= 0; i-- {
@@ -491,7 +534,13 @@ func (m *Model) ctxUsage() (used, window, pct int, known bool) {
 		return 0, window, 0, true
 	}
 	used = last.InputTokens + last.CacheReadTokens + last.OutputTokens
-	return used, window, clamp(used * 100 / window), true
+	if used < 0 {
+		used = 0
+	}
+	if used > window*100 {
+		used = window * 100
+	}
+	return used, window, clamp(int(int64(used) * 100 / int64(window))), true
 }
 
 // compactTokens renders a token count for the status line: 52k, 256k, 1.2M.
@@ -506,6 +555,9 @@ func (m *Model) ctxBar() (styled, plain string) {
 	}
 	const cells = 10
 	filled := pct * cells / 100
+	if filled < 0 {
+		filled = 0
+	}
 	if filled > cells {
 		filled = cells
 	}
@@ -817,6 +869,21 @@ func (m *Model) modalBox(mod modal) (box string, ox, oy, bw, bh int) {
 // band — not crush's transparent dialog. w/h are the window's outer
 // size.
 func (m *Model) sideView(w, h int) string {
+	// Key on the raw field text, not the normalized sideQuery: the
+	// search line renders the raw case, so a case-only edit must miss.
+	raw := m.sideSearch.string()
+	if c := m.sideCache; c.hit && c.w == w && c.h == h && c.rev == m.st.Rev() &&
+		c.query == raw && c.cursor == m.sideCursorID && c.active == m.activeID() &&
+		c.loc == m.loc && c.style == m.th.styleGen {
+		return c.val
+	}
+	out := m.sideViewUncached(w, h)
+	m.sideCache = sideCacheEntry{w: w, h: h, rev: m.st.Rev(), query: raw,
+		cursor: m.sideCursorID, active: m.activeID(), loc: m.loc, style: m.th.styleGen, val: out, hit: true}
+	return out
+}
+
+func (m *Model) sideViewUncached(w, h int) string {
 	th := m.th
 	inner := maxInt(1, w-2)
 	rows := m.sideRowsFiltered()
@@ -1063,6 +1130,12 @@ func (m *Model) syncTrans() bool {
 			m.followBase = 0 // mirror swapped: line counts no longer comparable
 			m.transFor = id
 		}
+		// The in-flight streaming item renders prefix-incrementally; pin
+		// its identity so renderAssistant can find it in the item list.
+		m.streamGen = 0
+		if s := snap.Streaming; s != nil {
+			m.streamGen = s.Gen
+		}
 		m.trans.apply(m, snap.Items)
 	}
 	return snap != nil
@@ -1296,6 +1369,24 @@ func (m *Model) updateTermTitle() {
 }
 
 func (m *Model) statusBar(w int) string {
+	sec := m.now.Unix()
+	if m.now.IsZero() {
+		sec = time.Now().Unix()
+	}
+	extra := fmt.Sprintf("%v|%v|%v|%v", m.follow, m.followBase, m.dockVisible, m.sideVisible)
+	// The "N new" hint counts transcript lines past followBase.
+	if !m.follow && m.followBase > 0 {
+		extra += fmt.Sprintf("|%d", m.trans.total())
+	}
+	if v, ok := m.statusCache.lookup(w, m.st.Rev(), sec, m.activeID(), m.loc, m.th.styleGen, extra); ok {
+		return v
+	}
+	out := m.statusBarUncached(w)
+	m.statusCache.store(w, m.st.Rev(), sec, m.activeID(), m.loc, m.th.styleGen, extra, out)
+	return out
+}
+
+func (m *Model) statusBarUncached(w int) string {
 	th := m.th
 	ws, wsPlain := "", ""
 	if id := m.activeID(); id != "" {
@@ -1367,22 +1458,29 @@ func (m *Model) statusBar(w int) string {
 	// The right edge (connection, tokens, t/s) is the readout the strip
 	// exists for: a clipped " · 125t/s" tail reads as a missing feature.
 	// When the segments would spill the row, the transient left parts give
-	// way in order — context bar, then the hint (narrowed, then dropped),
-	// then the workspace label — and the right edge is never clipped.
+	// way in order — the hint (narrowed, then dropped), then the context
+	// bar, then the workspace label — and the right edge is never clipped.
+	// The hint goes first: it is key guidance, while the context bar is
+	// the readout a long conversation must keep (dropping it first made
+	// the bar look empty as soon as the token counts grew a digit).
 	spare := func() int {
-		return w - runewidth.StringWidth(wsPlain+permPlain+hints+ctxPlain+conn+tokPlain) - 2
+		// conn is styled: measure its plain width (StringWidth counts
+		// the escape parameter bytes as cells and overstates it ~7).
+		return w - runewidth.StringWidth(wsPlain+permPlain+hints+ctxPlain+tokPlain) - plainWidth(conn) - 2
 	}
 	if s := spare(); s < 1 {
-		if ctxPlain != "" {
-			ctxBar, ctxPlain, hints = "", "", strings.TrimRight(hints, " ")
-			s = spare()
-		}
-		if s < 1 && hints != "" {
-			if hw := runewidth.StringWidth(hints) + s; hw >= 8 {
+		if hints != "" {
+			// Truncate one cell short of the exact fit: spare() must
+			// land at 1, or the next drop fires on a row that fit.
+			if hw := runewidth.StringWidth(hints) + s - 1; hw >= 8 {
 				hints = runewidth.Truncate(hints, hw, "…")
 			} else {
 				hints = ""
 			}
+			s = spare()
+		}
+		if s < 1 && ctxPlain != "" {
+			ctxBar, ctxPlain = "", ""
 			s = spare()
 		}
 		if s < 1 && wsPlain != "" {
@@ -1845,10 +1943,38 @@ func padLines(lines []string, w, h int) []string {
 
 var ansiSeqRe = regexp.MustCompile("\x1b\\[[0-9;?]*[A-Za-z]")
 
+// plainWidthCache memoizes widths of repeated styled strings (top bar,
+// status, modal rows): the regex strip + rune walk dominates chrome
+// frames. Bounded: past the cap the table resets rather than growing
+// with every distinct line ever painted.
+var (
+	plainWidthCache   = map[string]int{}
+	plainWidthCacheN  int
+	plainWidthCacheMu sync.Mutex
+)
+
 // plainWidth returns the visible display width of s; ANSI sequences are
 // ignored (runewidth would count every byte of them).
 func plainWidth(s string) int {
-	return runewidth.StringWidth(ansiSeqRe.ReplaceAllString(s, ""))
+	if len(s) > 1024 {
+		return runewidth.StringWidth(ansiSeqRe.ReplaceAllString(s, ""))
+	}
+	plainWidthCacheMu.Lock()
+	if w, ok := plainWidthCache[s]; ok {
+		plainWidthCacheMu.Unlock()
+		return w
+	}
+	plainWidthCacheMu.Unlock()
+	w := runewidth.StringWidth(ansiSeqRe.ReplaceAllString(s, ""))
+	plainWidthCacheMu.Lock()
+	if plainWidthCacheN >= 4096 {
+		plainWidthCache = map[string]int{}
+		plainWidthCacheN = 0
+	}
+	plainWidthCache[s] = w
+	plainWidthCacheN++
+	plainWidthCacheMu.Unlock()
+	return w
 }
 
 // truncDisplay truncates a styled string to a display width, closing the

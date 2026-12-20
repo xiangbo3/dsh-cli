@@ -571,6 +571,81 @@ type ChunkEventData struct {
 	Chunk StreamChunk `json:"chunk"`
 }
 
+// StreamEndData is the data of the synthetic assistant/stream-end event.
+type StreamEndData struct {
+	Outcome string `json:"outcome"` // abandoned
+}
+
+// ---- uplink request shapes (client -> host) ------------------------------
+
+// SessionAddress is the session-scoped request address (the host's
+// address.kind discriminator).
+type SessionAddress struct {
+	Kind      string `json:"kind"` // "session"
+	SessionId string `json:"sessionId"`
+}
+
+// SubagentAddress is the subagent-transcript request address.
+type SubagentAddress struct {
+	Kind            string `json:"kind"` // "subagent"
+	ParentSessionId string `json:"parentSessionId"`
+	ChildSessionId  string `json:"childSessionId"`
+	Mode            string `json:"mode"` // "one-shot" | "continuable"
+}
+
+// HistoryRequest is the session/subagent history page body: the address
+// plus the page edges (throughSeq rides as the placeholder the cursor
+// patcher replaces).
+type HistoryRequest struct {
+	Address     any   `json:"address"` // SessionAddress or SubagentAddress
+	ThroughSeq  int64 `json:"throughSeq"`
+	BeforeSeq   int64 `json:"beforeSeq,omitempty"`
+	MaxMessages int   `json:"maxMessages,omitempty"`
+}
+
+// HistoryArgs is the history request envelope ({"args":{"request":...}}).
+type HistoryArgs struct {
+	Request HistoryRequest `json:"request"`
+}
+
+// DiscoverArgs is the llm.discoverModels uplink body.
+type DiscoverArgs struct {
+	SettingsNs string          `json:"settingsNs"`
+	Request    DiscoverRequest `json:"request"`
+}
+
+// InterruptByUserArgs is the subagents/interruptByUser uplink body (the
+// child id alone; the parent resolves host-side).
+type InterruptByUserArgs struct {
+	ChildSessionId string `json:"childSessionId"`
+}
+
+// AgentPresetSelectArgs is the agentPresets/select uplink body.
+type AgentPresetSelectArgs struct {
+	AgentId     string `json:"agentId"`
+	AgentPreset string `json:"agentPreset"`
+}
+
+// EventsResult is the $events/result outcome envelope: the client's
+// verdict on one pending approval or question.
+type EventsResult struct {
+	Kind  string `json:"kind"`  // "result"
+	Value any    `json:"value"` // approval outcome string or QuestionAnswers
+}
+
+// QuestionAnswers is the question outcome value (the host tool reads
+// result.answers directly).
+type QuestionAnswers struct {
+	Answers any `json:"answers"`
+}
+
+// EventsResultArgs is the $events/result uplink body.
+type EventsResultArgs struct {
+	ClientID string       `json:"clientId"`
+	EventID  string       `json:"eventId"`
+	Outcome  EventsResult `json:"outcome"`
+}
+
 // TurnStartEventData is the data of a "turn/start" event.
 type TurnStartEventData struct {
 	Turn int `json:"turn"`

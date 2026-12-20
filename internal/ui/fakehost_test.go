@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"dsh-cli/internal/core"
 	"dsh-cli/internal/protocol"
 
 	"github.com/coder/websocket"
@@ -65,6 +66,18 @@ func newFakeHost(t *testing.T) *fakeHost {
 	fh.Server = httptest.NewServer(http.HandlerFunc(fh.handle))
 	t.Cleanup(fh.Server.Close)
 	return fh
+}
+
+// awaitBaseline parks until the boot baseline has landed its roster and
+// workspace registry. The fake host's fakeLatency keeps the baseline
+// behind synchronous test setup in a plain build, but a -race build
+// slows the test body enough for the baseline's (usually empty)
+// session.list / workspace.list to land mid-test and clobber a
+// test-seeded roster. Seed per-test store state only AFTER this returns.
+func awaitBaseline(st *core.Store) {
+	for i := 0; i < 800 && (!st.RosterBaselined() || !st.WorkspacesBaselined()); i++ {
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // called reports whether the unary method hit the host (tests pin

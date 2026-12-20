@@ -5,8 +5,11 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,27 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 )
+
+// liveToken reads the stored launch token from the real home config (the
+// package TestMain redirects DSH_CLI_HOME to a throwaway dir).
+func liveToken(t *testing.T) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("home dir: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(home, ".dsh-cli", "config.json"))
+	if err != nil {
+		t.Skipf("read config: %v", err)
+	}
+	var c struct {
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(raw, &c) != nil || c.Token == "" {
+		t.Skip("no stored launch token")
+	}
+	return c.Token
+}
 
 // TestBootCtrlPEndToEnd reproduces "start, then press ctrl+p immediately":
 // it waits for boot to pick the active session, presses ctrl+p three times

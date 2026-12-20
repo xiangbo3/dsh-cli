@@ -233,7 +233,8 @@ func (w *workspaceModal) update(km tea.KeyMsg) (tea.Cmd, bool) {
 		case km.String() == "r":
 			if ws := w.current(0); ws != nil {
 				w.mode = wsRename
-				w.input = lineEdit{val: []rune(ws.Title), cur: len(ws.Title)}
+				rs := []rune(ws.Title)
+				w.input = lineEdit{val: rs, cur: len(rs)}
 				w.err = ""
 				return nil, true
 			}

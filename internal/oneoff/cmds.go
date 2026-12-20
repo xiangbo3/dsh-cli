@@ -124,7 +124,7 @@ func Workspaces(ctx context.Context, o Opts) error {
 	}
 	for _, w := range wsList {
 		fmt.Printf("%-10s  %-16s  %s  %d session%s\n",
-			shortWSID(w.WorkspaceId), w.Title, w.Path,
+			inline(shortWSID(w.WorkspaceId)), inline(w.Title), inline(w.Path),
 			len(w.SessionIds), pluralWS(len(w.SessionIds)))
 	}
 	if ids := store.ArchivedIDs(); len(ids) > 0 {

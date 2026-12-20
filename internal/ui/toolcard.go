@@ -155,25 +155,68 @@ func renderToolMeta(th *Theme, tb *core.ToolBlock, width int) []string {
 	case looksLikeRead(tb.Meta):
 		var m readMeta
 		if json.Unmarshal(tb.Meta, &m) == nil && len(m.Lines) > 0 {
+			stripReadMeta(&m)
 			return renderReadMeta(th, &m, width)
 		}
 	case looksLikeDiff(tb.Meta):
 		var m diffMeta
 		if json.Unmarshal(tb.Meta, &m) == nil && len(m.Diffs) > 0 {
+			stripDiffMeta(&m)
 			return renderDiffMeta(th, &m, width)
 		}
 	case looksLikeSearch(tb.Meta):
 		var m searchMeta
 		if json.Unmarshal(tb.Meta, &m) == nil {
+			stripSearchMeta(&m)
 			return renderSearchMeta(th, &m, width)
 		}
 	case looksLikeWeb(tb.Meta):
 		var m webMeta
 		if json.Unmarshal(tb.Meta, &m) == nil && len(m.Sources) > 0 {
+			stripWebMeta(&m)
 			return renderWebMeta(th, &m, width)
 		}
 	}
 	return nil
+}
+
+// The meta JSON reaches the fold as escaped text (the ingress strip only
+// ever saw `\u001b` as six printable bytes); decoding here materializes
+// the control bytes, so each decoded card passes the terminal strip
+// before render (G1 — check and use are on different forms).
+func stripReadMeta(m *readMeta) {
+	m.Path = textutil.StripTerminal(m.Path)
+	m.Lang = textutil.StripTerminal(m.Lang)
+	for i := range m.Lines {
+		m.Lines[i].Text = textutil.StripTerminal(m.Lines[i].Text)
+	}
+}
+
+func stripDiffMeta(m *diffMeta) {
+	for i := range m.Diffs {
+		m.Diffs[i].Path = textutil.StripTerminal(m.Diffs[i].Path)
+		m.Diffs[i].OldText = textutil.StripTerminal(m.Diffs[i].OldText)
+		m.Diffs[i].NewText = textutil.StripTerminal(m.Diffs[i].NewText)
+	}
+}
+
+func stripSearchMeta(m *searchMeta) {
+	for i := range m.Files {
+		m.Files[i].Path = textutil.StripTerminal(m.Files[i].Path)
+		for j := range m.Files[i].Matches {
+			m.Files[i].Matches[j].Line = textutil.StripTerminal(m.Files[i].Matches[j].Line)
+		}
+	}
+	for i := range m.Paths {
+		m.Paths[i] = textutil.StripTerminal(m.Paths[i])
+	}
+}
+
+func stripWebMeta(m *webMeta) {
+	for i := range m.Sources {
+		m.Sources[i].Url = textutil.StripTerminal(m.Sources[i].Url)
+		m.Sources[i].Title = textutil.StripTerminal(m.Sources[i].Title)
+	}
 }
 
 func looksLikeRead(raw json.RawMessage) bool {
